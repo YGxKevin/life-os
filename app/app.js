@@ -224,7 +224,7 @@
   const nextDay = (k) => { const [y, m, d] = k.split('-').map(Number); return ymd(new Date(y, m - 1, d + 1)); };
   const bornDay = (t) => { const ms = parseInt(String(t.id).slice(1, -3), 36); return ms > 1.6e12 && ms < Date.now() + 864e5 ? ymd(new Date(ms)) : ''; };
   function feeDays(t, now) {
-    if (!t.sched || t.status === '已放棄') return [];
+    if (!t.sched || t.status === '已放棄' || t.xid) return [];   // 工地看板連動的任務不扣（11/29 使用者選的）
     const end = t.status === '完成' ? (t.doneAt ? ymd(new Date(t.doneAt)) : '') : now;
     const b = bornDay(t);
     let k = nextDay(b && b > t.sched ? b : t.sched);
@@ -285,6 +285,12 @@
     return r;
   }
   const R0 = () => state.wallet.rates;
+  /* 還有沒入帳、該收回、該扣的嗎：工地看板那邊打勾、別台裝置改的，打開或同步進來時補結算一次 */
+  function owed() {
+    const W = state.wallet, have = new Set(W.log.filter((e) => e.ref).map((e) => e.ref)), base = new Set(W.base);
+    const want = rewardables(), ws = new Set(want.map((w) => w[0])), ids = new Set(state.tasks.map((t) => 't:' + t.id));
+    return want.some(([ref]) => !have.has(ref) && !base.has(ref)) || W.log.some((e) => e.ref && e.ref.startsWith('t:') && !ws.has(e.ref) && ids.has(e.ref)) || lateFees().length > 0;
+  }
   const foCents = () => (state.focus || []).reduce((n, f) => n + (f.pct ? f.min * f.pct : 0), 0);   // 專注累積的獎勵（單位：分＝1/100 元）
   const cents = (c) => '$' + (c / 100).toFixed(2);
   const balance = () => state.wallet.log.reduce((n, e) => n + e.amt, 0);
@@ -455,6 +461,7 @@
       const fresh = await (await fetch('/api/state', { cache: 'no-store', signal: ac.signal })).json();
       if (dirty || pushing || (modalCtl && !modalCtl.sticky) || midEdit()) return;
       adopt(fresh, `已同步 ${fresh._by || '其他裝置'} 的修改`);
+      if (owed()) save();
     } catch (e) { setNet(false); } finally { clearTimeout(timer); checking = false; }
   }
   function renderMeta() {
@@ -1156,9 +1163,65 @@
     { k: 'name', l: '名稱', v: () => NAME() + '//OS', go: () => { closePop(); openName(); } },
     { k: 'sound', l: '音效', v: () => (state.muted ? 'OFF' : 'ON'), go: (a) => openSound(a) },
     { k: 'rates', l: '獎勵金額', v: () => '', go: () => { closePop(); openRates(); } },
+    { k: 'ext', l: '工地看板', v: () => (state.ext?.url ? 'ON' : 'OFF'), go: () => { closePop(); openExtSet(); } },
     { k: 'phone', l: '手機', v: () => (lanInfo?.on ? 'ON' : 'OFF'), show: () => !!(lanInfo?.available && lanInfo.local), go: () => { closePop(); openPhone(); } },
     { k: 'ver', l: '版本', v: () => verInfo?.version || '', show: () => !!verInfo?.updatable, go: () => { closePop(); checkUpdate(); } }
   ];
+  /* 工地看板（11/29，389 看板）：選單多一個分頁，整個看板開在裡面；01 今日／02 明日／03 追蹤 由伺服器跟每日任務連動（server.py 的 Link）。
+     網址存在 data.json 的 ext，不寫在程式裡（Windows 版是公開的） */
+  function openExtSet() {
+    let st = null;
+    const load = () => fetch('/api/link389', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((v) => { st = v; if (modalCtl === ctl) render(); }).catch(() => {});
+    const line = () => {
+      if (!state.ext?.url || !st) return '';
+      if (!st.on || st.ok === null) return '連線中…';
+      const at = st.at ? fmtAt(st.at * 1000) : '';
+      return st.ok ? `已連動 ${st.n} 項（${at}）` : `連不到：${st.err || '沒有回應'}（${at}）`;
+    };
+    const render = () => {
+      const e = state.ext || {};
+      box.innerHTML = `
+        <div class="rt-head">SITE BOARD</div>
+        <h3 class="rt-title">工地看板</h3>
+        <form class="ext-f" data-form="ext">
+          <label class="wl-rate"><span>名稱</span><input class="in" name="name" value="${esc(e.name || '389')}" maxlength="12" autocomplete="off"></label>
+          <label class="wl-rate"><span>網址</span><input class="in" name="url" value="${esc(e.url || '')}" placeholder="https://" inputmode="url" autocomplete="off" spellcheck="false"></label>
+        </form>
+        ${line() ? `<p class="rt-sub ${st && st.ok === false ? 'warn' : ''}">${esc(line())}</p>` : ''}
+        <div class="rt-foot">${e.url ? '<button class="btn btn-ghost" data-act="off">取消連動</button>' : ''}<span class="sp"></span><button class="btn" data-act="save">儲存</button></div>`;
+    };
+    const keep = () => {
+      const f = box.querySelector('[data-form="ext"]'), url = f.elements.url.value.trim().replace(/\/+$/, ''), name = f.elements.name.value.trim() || '389';
+      if (url && !/^https?:\/\/[^\s/]+/.test(url)) { sfx.deny(); return toast('網址要用 http:// 或 https:// 開頭'); }
+      state.ext = { name, url }; save(); renderNav(); if (!url) showExt(false);
+      sfx.check(); render(); setTimeout(load, 2500);
+    };
+    const ctl = openModal('ext', {
+      dismiss: () => true, render,
+      click(e) {
+        const a = e.target.closest('[data-act]')?.dataset.act;
+        if (a === 'save') keep();
+        else if (a === 'off') { box.querySelector('[name="url"]').value = ''; keep(); }
+      },
+      submit(e) { e.preventDefault(); keep(); }
+    });
+    load();
+  }
+  let extOn = false, extTimer = 0;
+  function showExt(on) {
+    const v = $('#ext-v'), main = dash.querySelector('main.wrap'), url = state.ext?.url;
+    clearTimeout(extTimer);
+    extOn = !!(on && url);
+    if (extOn) {
+      if (v.dataset.src !== url) { v.innerHTML = `<iframe title="${esc(state.ext.name || '389')}" src="${esc(url)}/" allow="autoplay; fullscreen"></iframe>`; v.dataset.src = url; }
+      v.hidden = false; main.hidden = true; dash.scrollTop = 0; navActive = 'ext';
+    } else {
+      v.hidden = true; main.hidden = false;
+      if (navActive === 'ext') navActive = 'top';
+      extTimer = setTimeout(() => { if (!extOn) { v.innerHTML = ''; delete v.dataset.src; } }, 180000);   // 關掉 3 分鐘就卸載（工地看板每 5 秒會問一次它的主機）
+    }
+    renderNav();
+  }
   /* 手機連線（Windows 版）：開了伺服器會重開、改聽所有網卡；同一個 Wi-Fi 的手機掃 QR code（網址帶鑰匙）進來 */
   let lanInfo = null;
   const loadLan = () => fetch('/api/lan', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((v) => { lanInfo = v; return v; }).catch(() => null);
@@ -2197,12 +2260,14 @@
   NAV_SECS.unshift({ id: 'top', num: '00', title: '總覽', el: $('#stats') });
   let navActive = 'top';
   function renderNav() {
-    paint(snavList, NAV_SECS.map((x) => x.zone ? `<div class="snav-z">${esc(x.zone)}</div>`
+    paint(snavList, (state.ext?.url ? `<a href="#ext" class="snav-i snav-ext ${navActive === 'ext' ? 'on' : ''}" data-nav="ext" title="${esc(state.ext.name || '389')}"><b>▣</b><span>${esc(state.ext.name || '389')}</span></a>` : '') + NAV_SECS.map((x) => x.zone ? `<div class="snav-z">${esc(x.zone)}</div>`
       : `<a href="#${x.id}" class="snav-i ${x.id === navActive ? 'on' : ''}" data-nav="${x.id}" title="${esc(x.num + ' ' + x.title)}">
           <b>${x.num}</b><span>${esc(x.title)}</span>${navN[x.num] ? `<em>${esc(navN[x.num])}</em>` : ''}</a>`).join(''));
   }
   const hudH = () => dash.querySelector('.hud').offsetHeight;
   function goSec(id) {
+    if (id === 'ext') { showExt(true); if (mqMobile.matches) setDrawer(false); return; }
+    if (extOn) showExt(false);
     const x = NAV_SECS.find((y) => y.id === id); if (!x) return;
     const behavior = reduced ? 'auto' : 'smooth';
     if (id === 'top') dash.scrollTo({ top: 0, behavior }); else x.el.scrollIntoView({ behavior, block: 'start' });   // 面板有 scroll-margin-top＝HUD 高度，不會被蓋住
@@ -3092,7 +3157,7 @@
   if (seeded) save();                      // 第一次啟動：把初始資料寫成 data.json
   if (bootOff) { setNet(false); setNet(false); dirty = true; saveTimer = setTimeout(push, 5000); }   // 打開時連不到主機：一直重試，連上就送
   else if (bootPush) { save(); toast('上次沒存到主機的修改已補送'); }
-  else if (lateFees().length || !state.wallet.lateV) save();
+  else if (owed() || !state.wallet.lateV) save();
   renderOff(); updateHud();
   if (day.phase === 'on') enterDash(false); else { show('off'); $('#logo-in')?.focus(); }
   /* 只有一個每秒的計時器：時鐘每秒、問主機版本號每 5 秒。分頁在背景時全部停掉 */

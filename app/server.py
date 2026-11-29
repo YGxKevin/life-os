@@ -620,6 +620,212 @@ def sound_list():
     return out
 
 
+def write_data(state):
+    """存 data.json（呼叫的人要拿著 LOCK）：每天第一次先備份、版本號 +1。手機／電腦存檔和工地看板連動都走這裡"""
+    current = read_state()
+    cur = meta(current)
+    UPDATER.last_write = time.time()
+    if current is not None:
+        os.makedirs(BACKUPS, exist_ok=True)
+        backup = os.path.join(BACKUPS, "data-%s.json" % datetime.date.today().strftime("%Y%m%d"))
+        if not os.path.exists(backup):
+            shutil.copy2(DATA, backup)
+            old = sorted(n for n in os.listdir(BACKUPS) if n.startswith("data-") and n.endswith(".json"))
+            for name in old[:-KEEP_BACKUPS]:
+                os.remove(os.path.join(BACKUPS, name))
+    state["_rev"] = cur["rev"] + 1
+    state["_savedAt"] = datetime.datetime.now().isoformat(timespec="seconds")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = DATA + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    replace_file(tmp, DATA)
+    return state
+
+
+# ---------- 工地看板連動（11/29，389 看板） ----------
+# 設定在 data.json 的 ext＝{name, url}（齒輪 → 工地看板），沒填就不跑。每 30 秒（手機／電腦存檔後馬上）：
+#   389 的 01 今日／02 明日／03 追蹤 ⇄ 每日任務：任務帶 xid＝389 項目 id；現場 → 名稱有「現場」的類別、內務 → 有「內務」的類別；
+#   今日＝排今天、明日＝排明天、追蹤＝沒日期（日期跟著 389 的區走，Life 這邊改了會被蓋回來）。
+#   打勾、改名、換類別兩邊都同步；389 刪掉（或搬到工班欄）→ 沒做完的刪、做完的留著只斷開；Life 刪掉 → 389 也刪。
+#   上次對好的樣子記在 link389.json：比對它才知道是哪一邊改的（兩邊都改同一項時 389 贏）。389 連不到就整輪跳過，下一輪再對。
+LINK_FILE = os.path.join(DATA_DIR, "link389.json")
+
+
+class Link:
+    def __init__(self):
+        self.wake = threading.Event()
+        self.st = {"on": False, "ok": None, "at": 0, "err": "", "n": 0}
+
+    @staticmethod
+    def _call(url, body=None):
+        req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), method="GET" if body is None else "POST",
+                                     headers={"Content-Type": "application/json", "X-YM": "1", "User-Agent": "LifeOS-Link"})
+        with urllib.request.urlopen(req, timeout=15, context=Updater._ctx() if url.startswith("https") else None) as r:
+            return json.loads(r.read(4 * 1024 * 1024))
+
+    @staticmethod
+    def _uid():
+        n, digits, b = int(time.time() * 1000), "0123456789abcdefghijklmnopqrstuvwxyz", ""
+        while n:
+            n, r = divmod(n, 36)
+            b = digits[r] + b
+        return "t" + b + "".join(secrets.choice(digits) for _ in range(3))   # 跟畫面的 uid('t') 同一種（逾期扣款靠它算建立日）
+
+    def once(self):
+        try:
+            state = read_state() or {}
+        except ValueError:
+            return 300
+        cfg = state.get("ext") if isinstance(state.get("ext"), dict) else {}
+        url = str(cfg.get("url") or "").strip().rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            self.st.update(on=False, ok=None, err="")
+            return 300
+        self.st["on"] = True
+        R = {i["id"]: i for i in self._call(url + "/api/link").get("items", []) if isinstance(i, dict) and i.get("id")}
+        try:
+            with open(LINK_FILE, encoding="utf-8") as f:
+                snap = json.load(f)
+        except (OSError, ValueError):
+            snap = {}
+        same = snap.get("url") == url                     # 換了別的看板：舊的對照不算數，也不在新看板重建
+        S = snap.get("items", {}) if same else {}
+        today = datetime.date.today()
+        day = {"today": today.isoformat(), "tomorrow": (today + datetime.timedelta(days=1)).isoformat(), "follow": ""}
+        ops, nolink = [], set()
+        with LOCK:
+            life = read_state()
+            if not life or not isinstance(life.get("tasks"), list):
+                return 300
+            tasks = life["tasks"]
+            T = {t["xid"]: t for t in tasks if t.get("xid")}
+            cats = life.get("cats") or []
+            c_site = next((c["id"] for c in cats if "現場" in str(c.get("name"))), "")
+            c_off = next((c["id"] for c in cats if "內務" in str(c.get("name"))), "")
+            kcat = lambda k: c_off if k == "office" else c_site
+            catk = lambda c: "office" if c and c == c_off else "site" if c and c == c_site else None
+            done = lambda t: t.get("status") == "完成"
+            changed = False
+
+            def set_done(t, d):
+                nonlocal changed
+                if d == done(t):
+                    return
+                if d:
+                    t["status"], t["doneAt"] = "完成", int(time.time() * 1000)
+                else:
+                    t["status"] = "未開始"
+                    t.pop("doneAt", None)
+                changed = True
+
+            def put(t, k, v):
+                nonlocal changed
+                if t.get(k) != v:
+                    t[k], changed = v, True
+
+            for i in set(R) | set(S) | set(T):
+                r, s, t = R.get(i), S.get(i), T.get(i)
+                if s and s.get("nolink"):
+                    s = None
+                if r and not t:
+                    if s:                                  # 連過、Life 這邊刪掉了 → 389 也刪
+                        ops.append({"op": "del", "id": i})
+                    elif r.get("done"):                    # 389 已經勾掉的不帶進來
+                        nolink.add(i)
+                    else:
+                        tasks.append({"id": self._uid(), "p": "", "type": "行動", "status": "未開始", "name": r["text"], "sched": day.get(r["sec"], ""),
+                                      "est": "", "wait": "", "cat": kcat(r.get("k")), "xid": i})
+                        changed = True
+                    continue
+                if r and t:
+                    up = {}
+                    if s is None:                          # 第一次配對：名稱用 389 的；有一邊勾了就算完成；類別以 Life 的為準
+                        d = bool(r.get("done")) or done(t)
+                        set_done(t, d)
+                        if d != bool(r.get("done")):
+                            up["done"] = d
+                        put(t, "name", r["text"])
+                        lk = catk(t.get("cat"))
+                        if lk and lk != r.get("k"):
+                            up["k"] = lk
+                        elif not lk:
+                            put(t, "cat", kcat(r.get("k")))
+                    else:
+                        if bool(r.get("done")) != bool(s.get("done")):
+                            set_done(t, bool(r.get("done")))
+                        elif done(t) != bool(s.get("done")):
+                            up["done"] = done(t)
+                        name = str(t.get("name") or "").strip()
+                        if r["text"] != s.get("text"):
+                            put(t, "name", r["text"])
+                        elif name and name != s.get("text"):
+                            up["text"] = name
+                        lk = catk(t.get("cat"))
+                        if r.get("k") != s.get("k"):
+                            put(t, "cat", kcat(r.get("k")))
+                        elif lk and lk != s.get("k"):
+                            up["k"] = lk
+                    put(t, "sched", day.get(r["sec"], ""))
+                    if up:
+                        ops.append(dict(op="set", id=i, **up))
+                    continue
+                if t:                                      # 389 沒有這一項了
+                    if s:                                  # 389 刪掉或搬到工班欄：做完的留著只斷開，沒做完的刪掉
+                        if done(t):
+                            t.pop("xid", None)
+                        else:
+                            tasks.remove(t)
+                        changed = True
+                    elif same:                             # 復原了刪掉的任務：在 389 重建
+                        sec = "today" if t.get("sched") == day["today"] else "tomorrow" if t.get("sched") == day["tomorrow"] else "follow"
+                        ops.append({"op": "add", "ref": t["id"], "sec": sec, "text": t.get("name") or "（未命名）", "k": catk(t.get("cat")) or "site", "done": done(t)})
+                    else:                                  # 第一次連這個看板：對不到的只斷開
+                        t.pop("xid", None)
+                        changed = True
+            if changed:
+                life["_by"] = "工地看板"
+                write_data(life)
+        items = list(R.values())
+        if ops:
+            res = self._call(url + "/api/link", {"ops": ops})
+            items = res.get("items", [])
+            ids = res.get("ids") or {}
+            if ids:
+                with LOCK:
+                    life = read_state()
+                    hit = False
+                    for t in life.get("tasks", []):
+                        if t.get("id") in ids:
+                            t["xid"], hit = ids[t["id"]], True
+                    if hit:
+                        life["_by"] = "工地看板"
+                        write_data(life)
+        keep = {i["id"]: {"text": i["text"], "done": bool(i.get("done")), "sec": i.get("sec"), "k": i.get("k")} for i in items if i.get("id")}
+        for i in nolink | {k for k, v in S.items() if v.get("nolink")}:
+            if i in keep and keep[i]["done"]:
+                keep[i]["nolink"] = True
+        tmp = LINK_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"url": url, "at": int(time.time()), "items": keep}, f, ensure_ascii=False)
+        replace_file(tmp, LINK_FILE)
+        self.st.update(ok=True, at=int(time.time()), err="", n=sum(1 for v in keep.values() if not v.get("nolink")))
+        return 30
+
+    def loop(self):
+        while True:
+            try:
+                wait = self.once()
+            except Exception as e:                         # noqa: BLE001  389 沒開、網路斷了：下一輪再試
+                self.st.update(ok=False, at=int(time.time()), err=("%s: %s" % (type(e).__name__, e))[:200])
+                wait = 60
+            self.wake.wait(wait)
+            self.wake.clear()
+
+
+LINK = Link()
+
+
 def meta(state):
     state = state or {}
     return {"rev": int(state.get("_rev") or 0), "savedAt": state.get("_savedAt") or "", "by": state.get("_by") or ""}
@@ -783,6 +989,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(403, {"error": "forbidden host"})
             if path == "/api/lan":
                 return self._json(200, lan_info(self._local()))
+            if path == "/api/link389":                   # 工地看板連動的狀態（齒輪 → 工地看板）
+                return self._json(200, LINK.st)
             if path == "/api/lan/qr.svg":
                 info = lan_info(self._local())
                 if not info["url"]:
@@ -866,24 +1074,9 @@ class Handler(SimpleHTTPRequestHandler):
                 # 這個裝置手上的是舊版本：別的裝置已經存過了，拒絕覆寫
                 return self._json(409, dict(cur, error="conflict"))
 
-            UPDATER.last_write = time.time()
-            if current is not None:
-                os.makedirs(BACKUPS, exist_ok=True)
-                backup = os.path.join(BACKUPS, "data-%s.json" % datetime.date.today().strftime("%Y%m%d"))
-                if not os.path.exists(backup):
-                    shutil.copy2(DATA, backup)
-                    old = sorted(n for n in os.listdir(BACKUPS) if n.startswith("data-") and n.endswith(".json"))
-                    for name in old[:-KEEP_BACKUPS]:
-                        os.remove(os.path.join(BACKUPS, name))
-
-            state["_rev"] = cur["rev"] + 1
-            state["_savedAt"] = datetime.datetime.now().isoformat(timespec="seconds")
-            os.makedirs(DATA_DIR, exist_ok=True)
-            tmp = DATA + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=1)
-            replace_file(tmp, DATA)
-            return self._json(200, dict(meta(state), ok=True))
+            write_data(state)
+        LINK.wake.set()                                  # 有連工地看板的話，馬上把這次的修改送過去
+        return self._json(200, dict(meta(state), ok=True))
 
     def _sounds(self, path):
         """音效庫：上傳、改名、刪除（移到 .trash）、復原。檔名一律過 sound_name()，只能動 sounds/ 裡的檔"""
@@ -972,6 +1165,7 @@ if __name__ == "__main__":
     UPDATER.server = server
     if UPDATER.enabled:
         threading.Thread(target=UPDATER.loop, daemon=True).start()
+    threading.Thread(target=LINK.loop, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
