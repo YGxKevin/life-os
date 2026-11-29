@@ -250,14 +250,25 @@
       W.log.push({ id: 'e:' + ref, ref, at: Date.now(), amt: a, note });
       r.gain += a; r.note = note; r.n++;
     }
-    const alive = (ref) => {                     // 項目還在（被刪掉的不收回，已經賺到的就是賺到了）
+    const alive = (ref) => {                     // 項目還在（刪掉的舊項目不收回；24 小時內入帳的會收回，見下面）
       const i = ref.indexOf(':'), k = ref.slice(0, i), id = ref.slice(i + 1);
       if (k === 'h') return state.habits.some((x) => x.id === id.slice(0, id.lastIndexOf(':')));
       if (k === 'r') return state.reviews.some((x) => x.id === id);
       if (k === 'f') return state.focus.some((x) => x.id === id);
       return k === 't' ? state.tasks.some((t) => t.id === id) : k === 'p' ? state.projects.some((p) => p.id === id) : id === dayKey;
     };
-    W.log = W.log.filter((e) => { if (!e.ref || wantSet.has(e.ref) || !alive(e.ref)) return true; r.loss += e.amt; return false; });
+    /* 11/29 修刷錢漏洞（朋友在 Windows 版發現）：勾完成 → 刪掉 → 重建再勾，同一件事可以一直拿錢。
+       現在任務、專案、習慣、復盤、專注入帳 24 小時內被刪掉，那筆收回（復原刪除會再入帳）；更舊的刪掉照舊不收回，整理舊紀錄不會扣錢。
+       開始今日、晨晚間 routine 的編號帶日期，過了那天本來就不在「該有」的清單裡，不能算成被刪掉 */
+    const DELETABLE = new Set(['t', 'p', 'h', 'r', 'f']);
+    const fresh = (e) => DELETABLE.has(e.ref.slice(0, e.ref.indexOf(':'))) && Date.now() - e.at < 864e5;
+    W.log = W.log.filter((e) => {
+      if (!e.ref || wantSet.has(e.ref)) return true;
+      const gone = !alive(e.ref);
+      if (gone && !fresh(e)) return true;
+      r.loss += e.amt; if (gone) r.del = true;
+      return false;
+    });
     W.base = W.base.filter((ref) => wantSet.has(ref) || !alive(ref));
     /* 兩台裝置各自扣了同一天（離線時）：後面那筆拿掉重複的天數、按比例退回 */
     const seen = new Set();
@@ -324,7 +335,7 @@
       if (got.gain) coinFx(got.gain); else updateCoin(true);
       if (got.gain) { if (!evOwn('earn')) [988, 1319].forEach((f, i) => beep(f, i ? 0.22 : 0.07, 0.04, i * 0.07)); toast(`＋${money(got.gain)}　${got.n > 1 ? got.n + ' 個項目完成' : got.note}${fee ? '　' + fee : ''}`, null, 3200); }
       else if (fee) { sfx.deny(); toast(fee, null, 4200); }
-      else toast(`已收回 ${money(got.loss)}（取消完成）`, null, 2600);
+      else toast(`已收回 ${money(got.loss)}（${got.del ? '刪除' : '取消完成'}）`, null, 2600);
     }
     try { localStorage.setItem('kos.state', JSON.stringify(state)); } catch (e) { /* ignore */ }
     if (!online) return setSave('local');
@@ -1167,8 +1178,8 @@
     { k: 'phone', l: '手機', v: () => (lanInfo?.on ? 'ON' : 'OFF'), show: () => !!(lanInfo?.available && lanInfo.local), go: () => { closePop(); openPhone(); } },
     { k: 'ver', l: '版本', v: () => verInfo?.version || '', show: () => !!verInfo?.updatable, go: () => { closePop(); checkUpdate(); } }
   ];
-  /* 工地看板（11/29，389 看板）：選單多一個分頁，整個看板開在裡面；01 今日／02 明日／03 追蹤 由伺服器跟每日任務連動（server.py 的 Link）。
-     網址存在 data.json 的 ext，不寫在程式裡（Windows 版是公開的） */
+  /* 工地看板（11/29，389 看板）：01 今日／02 明日／03 追蹤 由伺服器跟每日任務連動（server.py 的 Link），這裡只填網址、看連線狀態。
+     網址存在 data.json 的 ext，不寫在程式裡（Windows 版是公開的）。原本還有一個把整個看板開在裡面的分頁，使用者說不要，11/29 拿掉 */
   function openExtSet() {
     let st = null;
     const load = () => fetch('/api/link389', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((v) => { st = v; if (modalCtl === ctl) render(); }).catch(() => {});
@@ -1184,16 +1195,15 @@
         <div class="rt-head">SITE BOARD</div>
         <h3 class="rt-title">工地看板</h3>
         <form class="ext-f" data-form="ext">
-          <label class="wl-rate"><span>名稱</span><input class="in" name="name" value="${esc(e.name || '389')}" maxlength="12" autocomplete="off"></label>
           <label class="wl-rate"><span>網址</span><input class="in" name="url" value="${esc(e.url || '')}" placeholder="https://" inputmode="url" autocomplete="off" spellcheck="false"></label>
         </form>
         ${line() ? `<p class="rt-sub ${st && st.ok === false ? 'warn' : ''}">${esc(line())}</p>` : ''}
         <div class="rt-foot">${e.url ? '<button class="btn btn-ghost" data-act="off">取消連動</button>' : ''}<span class="sp"></span><button class="btn" data-act="save">儲存</button></div>`;
     };
     const keep = () => {
-      const f = box.querySelector('[data-form="ext"]'), url = f.elements.url.value.trim().replace(/\/+$/, ''), name = f.elements.name.value.trim() || '389';
+      const f = box.querySelector('[data-form="ext"]'), url = f.elements.url.value.trim().replace(/\/+$/, '');
       if (url && !/^https?:\/\/[^\s/]+/.test(url)) { sfx.deny(); return toast('網址要用 http:// 或 https:// 開頭'); }
-      state.ext = { name, url }; save(); renderNav(); if (!url) showExt(false);
+      state.ext = { ...(state.ext || {}), url }; save();
       sfx.check(); render(); setTimeout(load, 2500);
     };
     const ctl = openModal('ext', {
@@ -1206,21 +1216,6 @@
       submit(e) { e.preventDefault(); keep(); }
     });
     load();
-  }
-  let extOn = false, extTimer = 0;
-  function showExt(on) {
-    const v = $('#ext-v'), main = dash.querySelector('main.wrap'), url = state.ext?.url;
-    clearTimeout(extTimer);
-    extOn = !!(on && url);
-    if (extOn) {
-      if (v.dataset.src !== url) { v.innerHTML = `<iframe title="${esc(state.ext.name || '389')}" src="${esc(url)}/" allow="autoplay; fullscreen"></iframe>`; v.dataset.src = url; }
-      v.hidden = false; main.hidden = true; dash.scrollTop = 0; navActive = 'ext';
-    } else {
-      v.hidden = true; main.hidden = false;
-      if (navActive === 'ext') navActive = 'top';
-      extTimer = setTimeout(() => { if (!extOn) { v.innerHTML = ''; delete v.dataset.src; } }, 180000);   // 關掉 3 分鐘就卸載（工地看板每 5 秒會問一次它的主機）
-    }
-    renderNav();
   }
   /* 手機連線（Windows 版）：開了伺服器會重開、改聽所有網卡；同一個 Wi-Fi 的手機掃 QR code（網址帶鑰匙）進來 */
   let lanInfo = null;
@@ -2260,14 +2255,12 @@
   NAV_SECS.unshift({ id: 'top', num: '00', title: '總覽', el: $('#stats') });
   let navActive = 'top';
   function renderNav() {
-    paint(snavList, (state.ext?.url ? `<a href="#ext" class="snav-i snav-ext ${navActive === 'ext' ? 'on' : ''}" data-nav="ext" title="${esc(state.ext.name || '389')}"><b>▣</b><span>${esc(state.ext.name || '389')}</span></a>` : '') + NAV_SECS.map((x) => x.zone ? `<div class="snav-z">${esc(x.zone)}</div>`
+    paint(snavList, NAV_SECS.map((x) => x.zone ? `<div class="snav-z">${esc(x.zone)}</div>`
       : `<a href="#${x.id}" class="snav-i ${x.id === navActive ? 'on' : ''}" data-nav="${x.id}" title="${esc(x.num + ' ' + x.title)}">
           <b>${x.num}</b><span>${esc(x.title)}</span>${navN[x.num] ? `<em>${esc(navN[x.num])}</em>` : ''}</a>`).join(''));
   }
   const hudH = () => dash.querySelector('.hud').offsetHeight;
   function goSec(id) {
-    if (id === 'ext') { showExt(true); if (mqMobile.matches) setDrawer(false); return; }
-    if (extOn) showExt(false);
     const x = NAV_SECS.find((y) => y.id === id); if (!x) return;
     const behavior = reduced ? 'auto' : 'smooth';
     if (id === 'top') dash.scrollTo({ top: 0, behavior }); else x.el.scrollIntoView({ behavior, block: 'start' });   // 面板有 scroll-margin-top＝HUD 高度，不會被蓋住
