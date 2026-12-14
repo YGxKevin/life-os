@@ -5,6 +5,7 @@
 - GET  /api/state  讀取 data.json（還沒有資料時回傳 null）
 - PUT  /api/state  把看板目前的資料寫回 data.json（每天第一次寫入前，先備份到 backups/）
 - GET  /api/rev    只回傳目前的版本號與存檔時間（給多裝置同步用，很輕）
+- GET  /api/ledger 帳本（真實的錢，ledger.json）；POST /api/ledger/import（記帳本匯出的 xlsx）、/api/ledger/ops {ops}
 - GET  /api/sounds 列出 sounds/ 資料夾裡的音檔 [{n: 檔名, v: 版本}]（音效庫：把 mp3/wav/ogg/m4a 丟進去就會出現在音色清單）
   POST /api/sounds?name=檔名（內容＝音檔本身，最多 8 MB，同名自動加編號）、/api/sounds/rename {from, to}、
   /api/sounds/delete {name}（移到 sounds/.trash，可以復原）、/api/sounds/restore {name}
@@ -646,7 +647,8 @@ def write_data(state):
 # ---------- 工地看板連動（11/29，389 看板） ----------
 # 設定在 data.json 的 ext＝{name, url}（齒輪 → 工地看板），沒填就不跑。每 30 秒（手機／電腦存檔後馬上）：
 #   389 的 01 今日／02 明日／03 追蹤 ⇄ 每日任務：任務帶 xid＝389 項目 id；現場 → 名稱有「現場」的類別、內務 → 有「內務」的類別；
-#   今日＝排今天、明日＝排明天、追蹤＝沒日期（日期跟著 389 的區走，Life 這邊改了會被蓋回來）。
+#   今日＝排今天、明日＝排明天、追蹤＝沒日期。日期雙向（11/29）：Life 改成今天／明天 → 389 搬到今日／明日，改成別天或清掉 → 搬到追蹤、
+#   Life 留著那個日期；追蹤裡排了日期的，到了那天自動搬到今日；389 搬區 → Life 日期跟著變。上次對好的日期記在 link389.json 的 d。
 #   打勾、改名、換類別兩邊都同步；389 刪掉（或搬到工班欄）→ 沒做完的刪、做完的留著只斷開；Life 刪掉 → 389 也刪。
 #   上次對好的樣子記在 link389.json：比對它才知道是哪一邊改的（兩邊都改同一項時 389 贏）。389 連不到就整輪跳過，下一輪再對。
 LINK_FILE = os.path.join(DATA_DIR, "link389.json")
@@ -766,16 +768,37 @@ class Link:
                             put(t, "cat", kcat(r.get("k")))
                         elif lk and lk != s.get("k"):
                             up["k"] = lk
-                    put(t, "sched", day.get(r["sec"], ""))
+                    want, cur = day.get(r["sec"], ""), t.get("sched") or ""
+                    if s is None:                          # 第一次配對：今日／明日照區，追蹤保留 Life 的日期
+                        if r["sec"] != "follow":
+                            put(t, "sched", want)
+                    elif r["sec"] != s.get("sec"):         # 389 搬了區 → Life 日期跟著（搬到追蹤＝清掉日期）
+                        put(t, "sched", want)
+                    elif cur != s.get("d", cur):           # Life 改了日期 → 389 搬到對應的區（過去的日期當作今天）
+                        if cur and cur < day["today"]:
+                            cur = day["today"]
+                            put(t, "sched", cur)
+                        to = "today" if cur == day["today"] else "tomorrow" if cur == day["tomorrow"] else "follow"
+                        if to != r["sec"]:
+                            up["sec"] = to
+                    elif done(t):                          # 做完的不換日期，留在完成那天（12/03：不然 389 留著不清，Life 今日就一直有）
+                        pass
+                    elif r["sec"] != "follow":             # 沒人動：今日／明日每天換成當天的日期（今日沒做完的不會變逾期）
+                        put(t, "sched", want)
+                    elif cur and cur <= day["today"]:      # 追蹤裡排了日期、到了那天 → 搬到今日
+                        put(t, "sched", day["today"])
+                        up["sec"] = "today"
                     if up:
                         ops.append(dict(op="set", id=i, **up))
                     continue
                 if t:                                      # 389 沒有這一項了
-                    if s:                                  # 389 刪掉或搬到工班欄：做完的留著只斷開，沒做完的刪掉
-                        if done(t):
-                            t.pop("xid", None)
-                        else:
-                            tasks.remove(t)
+                    if s:                                  # 389 刪掉或搬到工班欄 → Life 也刪（12/03 使用者：「我都刪掉了為何還在」）
+                        if done(t):                        # 做完拿到的錢留著：入帳紀錄拿掉 ref，畫面的 settle 就不會當成「24 小時內刪掉」收回
+                            for e in (life.get("wallet") or {}).get("log") or []:
+                                if e.get("ref") == "t:" + t["id"]:
+                                    e.pop("ref", None)
+                                    e["fix"] = 1           # 錢包明細不出現刪除鈕（沒 ref 的會被當成花費）
+                        tasks.remove(t)
                         changed = True
                     elif same:                             # 復原了刪掉的任務：在 389 重建
                         sec = "today" if t.get("sched") == day["today"] else "tomorrow" if t.get("sched") == day["tomorrow"] else "follow"
@@ -786,6 +809,8 @@ class Link:
             if changed:
                 life["_by"] = "工地看板"
                 write_data(life)
+            dmap = {t["xid"]: t.get("sched") or "" for t in tasks if t.get("xid")}   # 這一輪對好的日期
+            dref = {t["id"]: t.get("sched") or "" for t in tasks}
         items = list(R.values())
         if ops:
             res = self._call(url + "/api/link", {"ops": ops})
@@ -798,10 +823,11 @@ class Link:
                     for t in life.get("tasks", []):
                         if t.get("id") in ids:
                             t["xid"], hit = ids[t["id"]], True
+                            dmap[ids[t["id"]]] = dref.get(t["id"], "")
                     if hit:
                         life["_by"] = "工地看板"
                         write_data(life)
-        keep = {i["id"]: {"text": i["text"], "done": bool(i.get("done")), "sec": i.get("sec"), "k": i.get("k")} for i in items if i.get("id")}
+        keep = {i["id"]: {"text": i["text"], "done": bool(i.get("done")), "sec": i.get("sec"), "k": i.get("k"), "d": dmap.get(i["id"], "")} for i in items if i.get("id")}
         for i in nolink | {k for k, v in S.items() if v.get("nolink")}:
             if i in keep and keep[i]["done"]:
                 keep[i]["nolink"] = True
@@ -824,6 +850,412 @@ class Link:
 
 
 LINK = Link()
+
+
+# ---------- 帳本：真實的錢（12/14，記帳本 app 匯入） ----------
+# 跟 data.json 分開放 ledger.json：點數錢包、多裝置同步、localStorage 都不碰它；打開錢包的「帳本」分頁才載入。
+# 匯入：記帳本「設置 → 導出」的 xlsx（com.budget.portable-xlsx），用內建 zipfile 讀，不用裝套件。
+#   每筆都有記帳本的編號（source_uid）：重新匯入同一份或新一份不會重複。在 Life 改過的（ed）以 Life 為準、
+#   在 Life 刪掉的記在 del 不會再出現、在 Life 新增的（own）不會被匯入蓋掉；記帳本刪掉的（新匯出沒有、又沒在 Life 改過）就拿掉。
+# 修改：POST /api/ledger/ops {ops: [...]}，一筆一筆套用（put／del 紀錄、rule 開關、rule_put／rule_del 固定支出、
+#   sub_del／sub_put 訂閱、lput／ldel 其他清單〔LED_EDIT〕、cat_rename 分類改名、adj 帳戶校正、budget 預算〔per q＝每季〕）。
+# 重複記帳（rules，記帳本的 booking_id）：GET 時把到期的補上，編號 rp:<規則>:<年月> 固定，兩台同時打開也不會重複。
+LEDGER = os.path.join(DATA_DIR, "ledger.json")
+LED_LISTS = ("books", "accts", "cats", "recs", "xfer", "subs", "subRecs", "loans", "loanRecs", "savings", "savRecs")
+LED_EDIT = ("books", "accts", "cats", "xfer", "subs", "loans", "loanRecs", "savings", "savRecs")   # lput／ldel 能改的清單（紀錄走 put／del）
+X_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+X_REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+
+
+def xlsx_sheets(data):
+    """xlsx → {工作表名稱: [[儲存格值…]…]}（只用標準函式庫；字串、數字、布林）"""
+    z = zipfile.ZipFile(io.BytesIO(data))
+    if sum(i.file_size for i in z.infolist()) > 300 * 1024 * 1024:
+        raise ValueError("檔案解開太大")
+    import xml.etree.ElementTree as ET
+    wb = ET.fromstring(z.read("xl/workbook.xml"))
+    rels = {r.get("Id"): r.get("Target") for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
+    shared = []
+    if "xl/sharedStrings.xml" in z.namelist():
+        for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(X_NS + "si"):
+            shared.append("".join(t.text or "" for t in si.iter(X_NS + "t")))
+
+    def col(ref):
+        n = 0
+        for ch in ref:
+            if not ch.isalpha():
+                break
+            n = n * 26 + ord(ch.upper()) - 64
+        return n - 1
+
+    out = {}
+    for s in wb.iter(X_NS + "sheet"):
+        target = rels.get(s.get(X_REL)) or ""
+        path = target.lstrip("/") if target.startswith("/") else "xl/" + target
+        rows = []
+        for row in ET.fromstring(z.read(path)).iter(X_NS + "row"):
+            vals = []
+            for c in row.findall(X_NS + "c"):
+                i = col(c.get("r") or "")
+                t, v = c.get("t"), c.find(X_NS + "v")
+                if t == "inlineStr":
+                    val = "".join(x.text or "" for x in c.iter(X_NS + "t"))
+                elif v is None or v.text is None:
+                    val = None
+                elif t == "s":
+                    val = shared[int(v.text)]
+                elif t == "b":
+                    val = v.text == "1"
+                elif t in ("str", "e"):
+                    val = v.text
+                else:
+                    f = float(v.text)
+                    val = int(f) if f.is_integer() and abs(f) < 1e15 else f
+                while len(vals) < i:
+                    vals.append(None)
+                if i >= 0:
+                    vals.append(val) if len(vals) == i else vals.__setitem__(i, val)
+            rows.append(vals)
+        out[s.get("name")] = rows
+    return out
+
+
+def _ms(iso):
+    """2026-03-13T07:02:59.080Z → 毫秒"""
+    if not iso:
+        return None
+    try:
+        return int(datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _num(x):
+    try:
+        f = float(x or 0)
+    except (TypeError, ValueError):
+        return 0
+    f = round(f, 4)
+    return int(f) if f.is_integer() else f
+
+
+def _clean(d):
+    return {k: v for k, v in d.items() if v not in (None, "", [], False)}
+
+
+def ledger_from_xlsx(data):
+    """記帳本的匯出檔 → 帳本格式（卡號、記錄人、照片不收）"""
+    sh = xlsx_sheets(data)
+
+    def table(name):
+        rows = sh.get(name) or []
+        if not rows:
+            return []
+        head = [str(h or "") for h in rows[0]]
+        return [dict(zip(head, r + [None] * (len(head) - len(r)))) for r in rows[1:] if any(x is not None for x in r)]
+
+    man = {r.get("key"): r.get("value") for r in table("_Manifest")}
+    if man.get("format_id") != "com.budget.portable-xlsx" or "Records" not in sh:
+        raise ValueError("這不是記帳本「導出」的檔案")
+    out = {"src": _clean({"exported": man.get("exported_at_utc"), "app": man.get("app_version"), "tz": man.get("timezone")})}
+    out["books"] = [_clean({"id": r["source_uid"], "name": r["name"], "ord": _num(r.get("sort_order")), "st": r.get("status") or 0}) for r in table("Ledgers")]
+    rec_cur = {}
+    for r in table("Records"):
+        rec_cur.setdefault(r.get("ledger_id"), {}).setdefault(r.get("original_currency") or "TWD", 0)
+        rec_cur[r.get("ledger_id")][r.get("original_currency") or "TWD"] += 1
+    for b in out["books"]:
+        c = rec_cur.get(b["id"]) or {}
+        b["cur"] = max(c, key=c.get) if c else "TWD"
+    out["accts"] = [_clean({
+        "id": r["source_uid"], "name": r["name"], "cur": r.get("currency") or "TWD", "credit": r.get("account_type") == 0,
+        "limit": _num(r.get("credit_limit")) if r.get("account_type") == 0 else None,
+        "init": _num(r.get("credit_limit")) if r.get("account_type") != 0 else None,
+        "stmt": r.get("statement_day"), "bill": r.get("bill_day"), "st": r.get("status") or 0,
+        "out": not r.get("in_assets"), "ord": _num(r.get("sort_order"))}) for r in table("Accounts")]
+    subs = {}
+    for s in table("Subcategories"):
+        subs.setdefault(s.get("category_id"), []).append((_num(s.get("sort_order")), s.get("name")))
+    out["cats"] = [_clean({
+        "id": r["source_uid"], "book": r.get("ledger_id"), "name": r.get("name"), "inc": bool(r.get("is_income")),
+        "ord": _num(r.get("sort_order")), "subs": [n for _, n in sorted(subs.get(r["source_uid"], []), key=lambda x: -x[0]) if n]})
+        for r in table("Categories") if (r.get("status") or 0) != -1]
+    labels = {}
+    for l in table("RecordLabels"):
+        labels.setdefault(l.get("record_id"), []).append(l.get("label"))
+    kind = {"expense": "e", "income": "i", "reimbursement": "r", "refund": "f"}
+    out["recs"] = [_clean({
+        "id": r["source_uid"], "b": r.get("ledger_id"), "c": r.get("category_name"), "s": r.get("subcategory_name"),
+        "a": r.get("account_id"), "cur": r.get("original_currency") or "TWD", "amt": _num(r.get("original_amount")),
+        "aamt": _num(r.get("account_amount")) if r.get("account_currency") and r.get("account_currency") != r.get("original_currency") else None,
+        "t": _ms(r.get("occurred_at_utc")), "n": r.get("note"), "k": kind.get(r.get("record_type"), "e"),
+        "tg": labels.get(r["source_uid"]), "ig": 1 if r.get("ignore") else None, "p": r.get("parent_record_id"), "rp": r.get("booking_id")})
+        for r in table("Records")]
+    xk = {"transfer": "t", "fee": "fee", "balance_adjustment": "adj"}
+    out["xfer"] = [_clean({
+        "id": r["source_uid"], "a": r.get("account_id"), "ca": r.get("counterpart_account_id"), "cp": r.get("counterpart_entry_id"),
+        "cur": r.get("original_currency") or "TWD", "amt": _num(r.get("original_amount")) * (1 if r.get("is_income") else -1),
+        "t": _ms(r.get("occurred_at_utc")), "n": r.get("note"), "k": xk.get(r.get("entry_type"), "t")}) for r in table("AccountTransactions")]
+    per = {1: "月", 2: "年", 3: "週", 4: "日"}
+    out["subs"] = [_clean({
+        "id": r["source_uid"], "name": r.get("name"), "b": r.get("ledger_id"), "a": r.get("account_id"), "cur": r.get("currency") or "TWD",
+        "amt": _num(r.get("amount")), "per": r.get("重復週期") or per.get(r.get("period"), ""), "t": _ms(r.get("payment_date_utc")),
+        "end": _ms(r.get("end_date_utc")), "st": r.get("status") or 0}) for r in table("SubscriptionModels")]
+    out["subRecs"] = [_clean({"id": r["source_uid"], "sub": r.get("subscription_id"), "a": r.get("account_id"), "cur": r.get("currency") or "TWD",
+                              "amt": _num(r.get("amount")), "t": _ms(r.get("occurred_at_utc")), "n": r.get("note")}) for r in table("SubscriptionRecords")]
+    out["loans"] = [_clean({
+        "id": r["source_uid"], "in": r.get("loan_type") == 1, "who": r.get("target") or r.get("nick_name"), "amt": _num(r.get("amount")),
+        "cur": r.get("currency") or "TWD", "t": _ms(r.get("loan_date_utc")), "end": _ms(r.get("end_date_utc")), "a": r.get("account_id"),
+        "n": r.get("note"), "st": r.get("status") or 0}) for r in table("Loans")]
+    out["loanRecs"] = [_clean({"id": r["source_uid"], "loan": r.get("loan_id"), "more": r.get("loan_type") == 1, "amt": _num(r.get("amount")),
+                               "cur": r.get("currency") or "TWD", "a": r.get("account_id"), "t": _ms(r.get("occurred_at_utc")), "n": r.get("note")})
+                       for r in table("LoanRecords")]
+    out["savings"] = [_clean({"id": r["source_uid"], "name": r.get("name"), "cur": r.get("currency") or "TWD", "base": _num(r.get("base_value")),
+                              "goal": _num(r.get("target_value")), "ord": _num(r.get("sort_order"))}) for r in table("Savings")]
+    out["savRecs"] = [_clean({"id": r["source_uid"], "sav": r.get("saving_id"), "amt": _num(r.get("value")) * (-1 if r.get("收支") == "取出" else 1),
+                              "t": _ms(r.get("occurred_at_utc")), "n": r.get("note")}) for r in table("SavingRecords")]
+    for k in LED_LISTS:
+        out[k] = [x for x in out.get(k, []) if x.get("id")]
+    return out
+
+
+def read_ledger():
+    with LOCK:
+        if not os.path.exists(LEDGER):
+            return None
+        with open(LEDGER, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+
+def write_ledger(led):
+    """存 ledger.json（呼叫的人要拿著 LOCK）：每天第一次先備份到 backups/ledger-日期.json，版本號 +1"""
+    if os.path.exists(LEDGER):
+        os.makedirs(BACKUPS, exist_ok=True)
+        backup = os.path.join(BACKUPS, "ledger-%s.json" % datetime.date.today().strftime("%Y%m%d"))
+        if not os.path.exists(backup):
+            shutil.copy2(LEDGER, backup)
+            old = sorted(n for n in os.listdir(BACKUPS) if n.startswith("ledger-") and n.endswith(".json"))
+            for name in old[:-KEEP_BACKUPS]:
+                os.remove(os.path.join(BACKUPS, name))
+    led["rev"] = int(led.get("rev") or 0) + 1
+    led["savedAt"] = datetime.datetime.now().isoformat(timespec="seconds")
+    tmp = LEDGER + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(led, f, ensure_ascii=False, separators=(",", ":"))
+    replace_file(tmp, LEDGER)
+    return led
+
+
+def _ym(ms):
+    return datetime.datetime.fromtimestamp(ms / 1000).strftime("%Y-%m")
+
+
+def ledger_rules(led):
+    """從匯入的紀錄整理重複記帳規則：同一個 booking_id 取最新一筆；最近 62 天內還有出現的才算還在跑"""
+    rules = {r["id"]: r for r in led.get("rules") or []}
+    dead = set(led.get("del") or [])                   # 在 Life 刪掉的規則不再從紀錄長回來
+    last = {}
+    for r in led["recs"]:
+        if r.get("rp") and r["rp"] not in dead and not str(r["id"]).startswith("rp:") and r.get("t"):
+            if r["rp"] not in last or r["t"] > last[r["rp"]]["t"]:
+                last[r["rp"]] = r
+    now = time.time() * 1000
+    for bid, r in last.items():
+        d = datetime.datetime.fromtimestamp(r["t"] / 1000)
+        base = {"b": r.get("b"), "c": r.get("c"), "s": r.get("s"), "a": r.get("a"), "cur": r.get("cur"), "amt": r.get("amt"),
+                "k": r.get("k", "e"), "n": r.get("n"), "day": d.day, "hm": d.strftime("%H:%M")}
+        old = rules.get(bid)
+        if old and old.get("ed"):
+            old["last"] = max(old.get("last") or "", _ym(r["t"]))
+            continue
+        rules[bid] = _clean(dict(base, id=bid, last=max((old or {}).get("last") or "", _ym(r["t"])),
+                                 on=old.get("on", 1) if old else (1 if now - r["t"] < 62 * 864e5 else 0)))
+        rules[bid]["on"] = rules[bid].get("on", 0)
+    led["rules"] = list(rules.values())
+
+
+def ledger_due(led):
+    """把到期的重複記帳補成紀錄（今天以前、上次之後的每個月）；有補回傳 True"""
+    today = datetime.date.today()
+    ids = {r["id"] for r in led["recs"]}
+    have = {(r.get("rp"), _ym(r["t"])) for r in led["recs"] if r.get("rp") and r.get("t")}   # 這個月已經有了（記帳本先記了）就不補
+    dead = set(led.get("del") or [])
+    changed = False
+    for rule in led.get("rules") or []:
+        if not rule.get("on"):
+            continue
+        y, m = map(int, (rule.get("last") or today.strftime("%Y-%m")).split("-"))
+        while True:
+            m += 1
+            if m > 12:
+                y, m = y + 1, 1
+            if (y, m) > (today.year, today.month):
+                break
+            import calendar
+            day = min(int(rule.get("day") or 1), calendar.monthrange(y, m)[1])
+            if datetime.date(y, m, day) > today:
+                break
+            ym = "%04d-%02d" % (y, m)
+            rid = "rp:%s:%s" % (rule["id"], ym)
+            hh, mm = map(int, (rule.get("hm") or "09:00").split(":"))
+            if rid not in ids and rid not in dead and (rule["id"], ym) not in have:
+                led["recs"].append(_clean({"id": rid, "b": rule.get("b"), "c": rule.get("c"), "s": rule.get("s"), "a": rule.get("a"),
+                                           "cur": rule.get("cur"), "amt": rule.get("amt"), "k": rule.get("k", "e"), "n": rule.get("n"),
+                                           "rp": rule["id"], "own": 1,
+                                           "t": int(datetime.datetime(y, m, day, hh, mm).timestamp() * 1000)}))
+                ids.add(rid)
+            rule["last"] = ym
+            changed = True
+    return changed
+
+
+def ledger_merge(old, new):
+    """匯入：記帳本的新資料併進現有帳本（規則見上面）"""
+    old = old or {}
+    dead = set(old.get("del") or [])
+    out = {k: v for k, v in old.items() if k not in LED_LISTS}
+    out["src"] = new.get("src")
+    stat = {"add": 0, "upd": 0, "gone": 0, "keep": 0}
+    imported_rp = {(r.get("rp"), _ym(r["t"])) for r in new.get("recs", []) if r.get("rp") and r.get("t")}
+    for k in LED_LISTS:
+        cur = {x["id"]: x for x in old.get(k) or []}
+        res = []
+        seen = set()
+        for x in new.get(k) or []:
+            if x["id"] in dead:
+                continue
+            seen.add(x["id"])
+            o = cur.get(x["id"])
+            if o and o.get("ed"):
+                res.append(o)
+                stat["keep"] += k == "recs"
+            else:
+                res.append(x)
+                if k == "recs" and o is None:
+                    stat["add"] += 1
+                elif k == "recs" and o != x:
+                    stat["upd"] += 1
+        for i, o in cur.items():
+            if i in seen:
+                continue
+            if o.get("own"):
+                if k == "recs" and str(i).startswith("rp:") and (o.get("rp"), _ym(o["t"])) in imported_rp:
+                    continue                           # Life 自己補的重複記帳，記帳本也有同月那筆：留記帳本的
+                res.append(o)
+            elif o.get("ed"):
+                res.append(o)
+            elif k == "recs":
+                stat["gone"] += 1
+        out[k] = res
+    ledger_rules(out)
+    stat["recs"] = len(out["recs"])
+    return out, stat
+
+
+def ledger_ops(led, ops):
+    """Life 裡的修改：一筆一筆套用，同一筆重送也一樣（離線排隊重送不會重複）"""
+    led.setdefault("del", [])
+    for op in ops if isinstance(ops, list) else []:
+        if not isinstance(op, dict):
+            continue
+        kind = op.get("op")
+        if kind == "put" and isinstance(op.get("item"), dict) and op["item"].get("id"):
+            item = {k: v for k, v in op["item"].items() if not str(k).startswith("_")}
+            i = next((n for n, r in enumerate(led["recs"]) if r["id"] == item["id"]), None)
+            if i is None:
+                if item["id"] in led["del"]:           # 復原刪掉的匯入紀錄：當成在 Life 改過的
+                    led["del"].remove(item["id"])
+                    item["ed"] = 1
+                    item.pop("own", None)
+                else:
+                    item["own"] = 1
+                led["recs"].append(item)
+            else:
+                if led["recs"][i].get("own"):
+                    item["own"] = 1
+                else:
+                    item["ed"] = 1
+                    item.pop("own", None)
+                led["recs"][i] = item
+        elif kind == "del" and op.get("id"):
+            rid = op["id"]
+            gone = [r for r in led["recs"] if r["id"] == rid]
+            led["recs"] = [r for r in led["recs"] if r["id"] != rid]
+            if (gone and not gone[0].get("own")) or str(rid).startswith("rp:"):
+                if rid not in led["del"]:
+                    led["del"].append(rid)
+        elif kind == "rule" and op.get("id"):
+            for r in led.get("rules") or []:
+                if r["id"] == op["id"]:
+                    r["on"] = 1 if op.get("on") else 0
+                    if r["on"]:
+                        r["last"] = max(r.get("last") or "", datetime.date.today().strftime("%Y-%m"))   # 重新打開：從下個月開始補
+        elif kind == "adj" and op.get("id"):
+            for a in led.get("accts") or []:
+                if a["id"] == op["id"]:
+                    a["adj"] = _num(op.get("adj"))
+                    a["ed"] = 1
+        elif kind == "lput" and op.get("list") in LED_EDIT and isinstance(op.get("item"), dict) and op["item"].get("id"):
+            lst = led.setdefault(op["list"], [])
+            item = {k: v for k, v in op["item"].items() if not str(k).startswith("_") and k not in ("own", "ed")}
+            if item["id"] in led["del"]:
+                led["del"].remove(item["id"])
+            i = next((n for n, x in enumerate(lst) if x["id"] == item["id"]), None)
+            if i is None:
+                lst.append(dict(item, own=1, ed=1))
+            else:
+                lst[i] = dict(item, ed=1, **({"own": 1} if lst[i].get("own") else {}))   # 整筆換掉（清空的欄位才清得掉）
+        elif kind == "ldel" and op.get("list") in LED_EDIT and op.get("id"):
+            led[op["list"]] = [x for x in led.get(op["list"]) or [] if x["id"] != op["id"]]
+            if op["id"] not in led["del"]:
+                led["del"].append(op["id"])
+        elif kind == "cat_rename" and op.get("book") and op.get("to") and op.get("from") != op.get("to"):
+            a, b = str(op.get("from") or ""), str(op["to"])     # 分類改名：紀錄、固定支出、預算跟著改
+            for r in led["recs"]:
+                if r.get("b") == op["book"] and (r.get("c") or "") == a:
+                    r["c"] = b
+                    if not r.get("own"):
+                        r["ed"] = 1
+            for r in led.get("rules") or []:
+                if r.get("b") == op["book"] and (r.get("c") or "") == a:
+                    r["c"] = b
+                    r["ed"] = 1
+            cats = ((led.get("budgets") or {}).get(op["book"]) or {}).get("cats") or {}
+            if a in cats:
+                cats[b] = cats.pop(a)
+        elif kind == "rule_put" and isinstance(op.get("item"), dict) and op["item"].get("id"):
+            keys = ("id", "b", "c", "s", "a", "cur", "amt", "k", "n", "day", "hm", "on", "last")
+            item = {k: op["item"][k] for k in keys if k in op["item"]}
+            rules = led.setdefault("rules", [])
+            i = next((n for n, r in enumerate(rules) if r["id"] == item["id"]), None)
+            if item["id"] in led["del"]:
+                led["del"].remove(item["id"])
+            if i is None:
+                item.setdefault("last", datetime.date.today().strftime("%Y-%m"))
+                rules.append(dict(item, ed=1, own=1))
+            else:
+                rules[i] = dict(rules[i], **item, ed=1)     # 改過的規則：之後匯入不會被記帳本蓋掉
+        elif kind == "rule_del" and op.get("id"):
+            led["rules"] = [r for r in led.get("rules") or [] if r["id"] != op["id"]]
+            if op["id"] not in led["del"]:
+                led["del"].append(op["id"])
+        elif kind == "sub_del" and op.get("id"):
+            led["subs"] = [x for x in led.get("subs") or [] if x["id"] != op["id"]]
+            if op["id"] not in led["del"]:
+                led["del"].append(op["id"])
+        elif kind == "sub_put" and isinstance(op.get("item"), dict) and op["item"].get("id"):
+            item = {k: v for k, v in op["item"].items() if not str(k).startswith("_")}
+            if item["id"] in led["del"]:
+                led["del"].remove(item["id"])
+            led["subs"] = [x for x in led.get("subs") or [] if x["id"] != item["id"]] + [dict(item, ed=1)]
+        elif kind == "budget" and op.get("book"):
+            b = led.setdefault("budgets", {})
+            total = _num(op.get("total"))
+            cats = {str(k): _num(v) for k, v in (op.get("cats") or {}).items() if _num(v) > 0}
+            if total > 0 or cats:
+                b[str(op["book"])] = _clean({"total": total, "cats": cats, "per": "q" if op.get("per") == "q" else None})   # per q＝每季
+            else:
+                b.pop(str(op["book"]), None)
+    return led
 
 
 def meta(state):
@@ -893,10 +1325,14 @@ class Handler(SimpleHTTPRequestHandler):
         except ValueError:
             return False
 
-    def _json(self, code, obj):
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    def _json(self, code, obj, zip_ok=False):
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":") if zip_ok else None).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if zip_ok and len(body) > 2048 and "gzip" in (self.headers.get("Accept-Encoding") or ""):   # 帳本約 1 MB，壓過約 150 KB
+            body = gzip.compress(body, 6)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if code >= 400:                                # 出錯時可能還沒讀完對方送來的內容：這條連線不再重複用
@@ -1006,6 +1442,15 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, UPDATER.info())
             if path == "/api/sounds":
                 return self._json(200, sound_list())
+            if path == "/api/ledger":
+                try:
+                    with LOCK:
+                        led = read_ledger()
+                        if led and ledger_due(led):
+                            write_ledger(led)
+                except ValueError:
+                    return self._json(500, {"error": "ledger.json 格式壞了，請從 backups/ 還原"})
+                return self._json(200, led or {}, zip_ok=True)
             if path in ("/api/state", "/api/rev"):
                 try:
                     state = read_state()
@@ -1050,6 +1495,10 @@ class Handler(SimpleHTTPRequestHandler):
             if not self._host_ok():
                 return self._json(403, {"error": "forbidden host"})
             return self._sounds(path)
+        if path.startswith("/api/ledger"):
+            if not self._host_ok():
+                return self._json(403, {"error": "forbidden host"})
+            return self._ledger(path)
         if path != "/api/state":
             return self._json(404, {"error": "not found"})
         if not self._host_ok():
@@ -1077,6 +1526,42 @@ class Handler(SimpleHTTPRequestHandler):
             write_data(state)
         LINK.wake.set()                                  # 有連工地看板的話，馬上把這次的修改送過去
         return self._json(200, dict(meta(state), ok=True))
+
+    def _ledger(self, path):
+        """帳本：POST /api/ledger/import（內容＝記帳本匯出的 xlsx）、POST /api/ledger/ops {ops: [...]}"""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_BODY:
+            return self._json(413, {"error": "檔案最多 20 MB"})
+        raw = self.rfile.read(length)
+        if path == "/api/ledger/import":
+            try:
+                new = ledger_from_xlsx(raw)
+            except (ValueError, KeyError, zipfile.BadZipFile) as e:
+                return self._json(400, {"error": str(e) if isinstance(e, ValueError) else "讀不懂這個檔案，請用記帳本「設置 → 導出」的檔案"})
+            with LOCK:
+                try:
+                    old = read_ledger()
+                except ValueError:
+                    return self._json(500, {"error": "ledger.json 格式壞了，請從 backups/ 還原"})
+                led, stat = ledger_merge(old, new)
+                ledger_due(led)
+                write_ledger(led)
+            return self._json(200, dict(stat, ok=True, rev=led["rev"]))
+        if path == "/api/ledger/ops":
+            try:
+                ops = json.loads(raw.decode("utf-8")).get("ops")
+            except (ValueError, AttributeError):
+                return self._json(400, {"error": "bad json"})
+            with LOCK:
+                try:
+                    led = read_ledger()
+                except ValueError:
+                    return self._json(500, {"error": "ledger.json 格式壞了，請從 backups/ 還原"})
+                if not led:
+                    return self._json(404, {"error": "還沒有匯入帳本"})
+                write_ledger(ledger_ops(led, ops))
+            return self._json(200, {"ok": True, "rev": led["rev"]})
+        return self._json(404, {"error": "not found"})
 
     def _sounds(self, path):
         """音效庫：上傳、改名、刪除（移到 .trash）、復原。檔名一律過 sound_name()，只能動 sounds/ 裡的檔"""

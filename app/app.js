@@ -109,12 +109,17 @@
   let baseSnap = null;
   const state = await load();
   let day, dayKey, O;
+  const DAY_CUT = 4;                               // 凌晨 4 點：還沒結束今日就自動結束（12/09 定 3 點，12/11 使用者改 4 點）
+  let autoEnded = 0;                               // 這次載入有自動結束的天數（開機時要存回主機）
+  const dayCut = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d + 1, DAY_CUT).getTime(); };
   /* 補上缺的欄位，並把 day／O 指到目前的 state（從別的裝置載入新資料後也要重跑一次） */
   function normalize() {
     state.projects ||= []; state.tasks ||= []; state.reviews ||= []; state.days ||= {};
     state.domains ||= SEED.domains.map((d) => ({ ...d }));
     state.routines ||= { am: [...SEED_R.am], pm: [...SEED_R.pm] };
-    /* 「今日」以按下結束今日為準，不是午夜：前一天還開著（沒按結束）就繼續算那一天 */
+    /* 「今日」以按下結束今日為準，不是午夜：前一天還開著（沒按結束）就繼續算那一天。
+       但到了隔天凌晨 4 點（DAY_CUT）還開著就自動結束（12/09 使用者要求，12/11 從 3 點改 4 點），結束時間記成那個時間；每台裝置照同一條規則算，所以不靠伺服器 */
+    for (const k in state.days) { const d = state.days[k]; if (d.phase === 'on' && Date.now() >= dayCut(k)) { d.phase = 'ended'; d.endedAt = dayCut(k); d.autoEnd = 1; autoEnded++; } }
     const tp = state.days[TODAY]?.phase;
     const open = tp === 'on' || tp === 'ended' ? null
       : Object.keys(state.days).filter((k) => k < TODAY && state.days[k].phase === 'on').sort().pop();
@@ -1321,8 +1326,8 @@
       box.innerHTML = `
         <div class="rt-head">WALLET</div>
         <div class="wl-bal ${bal < 0 ? 'neg' : ''}">${COIN}<b>${money(bal)}</b></div>
-        <div class="wl-tabs" role="tablist">${[['shop', '商店', can], ['log', '紀錄', 0]].map(([k, l, n]) => `<button role="tab" data-act="tab" data-tab="${k}" aria-selected="${cur === k}" class="${cur === k ? 'on' : ''}">${l}${n ? `<em>${n}</em>` : ''}</button>`).join('')}</div>
-        ${cur === 'shop' ? shopTab() : logTab()}
+        <div class="wl-tabs" role="tablist">${[['shop', '商店', can], ['log', '紀錄', 0], ['led', '帳本', 0]].map(([k, l, n]) => `<button role="tab" data-act="tab" data-tab="${k}" aria-selected="${cur === k}" class="${cur === k ? 'on' : ''}">${l}${n ? `<em>${n}</em>` : ''}</button>`).join('')}</div>
+        ${cur === 'shop' ? shopTab() : cur === 'led' ? ledTab(() => { if (modalCtl === ctl && cur === 'led') render(); }) : logTab()}
         <div class="rt-foot"><button class="btn btn-ghost" data-act="rates">獎勵金額設定</button><span class="sp"></span><button class="btn" data-act="close">完成</button></div>`;
     };
     const refund = (bid) => {
@@ -1335,6 +1340,7 @@
       click(e) {
         const el = e.target.closest('[data-act]'); if (!el) return;
         const act = el.dataset.act, id = el.dataset.id;
+        if (act.startsWith('lg-') && lgClick(el, act, render, ctl)) return;
         if (act === 'close') ctl.close();
         else if (act === 'tab') { cur = wtab(el.dataset.tab); err = ''; render(); }
         else if (act === 'rates') { ctl.close(); openRates(true); }
@@ -1354,8 +1360,15 @@
           toast(`已刪除花費「${gone.note}」，${money(-gone.amt)} 退回錢包`, () => { W.log.push(gone); W.log.sort((a, b) => a.at - b.at); save(); updateCoin(); if (modalCtl === ctl) render(); });
         }
       },
+      change(e) {
+        if (e.target.id === 'lg-file') return lgImport(e.target.files[0], render);
+        const el = e.target.closest('[data-lg="book"]');
+        if (el) { LG.book = el.value; lgStore('kos.lgbook', el.value); LG.cat = ''; render(); }
+      },
+      input(e) { if (e.target.id === 'lg-q') { LG.q = e.target.value; paint($('#lg-list'), lgListHtml()); } },
       submit(e) {
         e.preventDefault();
+        if (e.target.dataset.form === 'lg-adj') return lgAdj(e.target, render);
         const f = e.target, note = f.note.value.trim(), amt = Math.round(+f.amt.value);
         keep = { note, amt: f.amt.value };
         if (!note) err = '請填買了什麼。';
@@ -1407,6 +1420,669 @@
       }
     });
   }
+
+  /* ══════════ 帳本：真實的錢（12/14，記帳本 app 匯入，之後在這裡記帳） ══════════
+     跟點數完全分開：資料在主機的 ledger.json（GET /api/ledger），不在 state、不進同步和 localStorage，打開「帳本」分頁才載入。
+     改動一筆一筆送 /api/ledger/ops（put／del 紀錄、rule 開關、adj 帳戶校正、budget 預算）；連不到主機先排在 kos.ledq，每 5 秒重送。
+     帳戶餘額＝起始餘額＋收支（ignore 的不算）＋轉帳＋訂閱扣款＋沒結清的借貸＋校正（adj）；記帳本的「餘額調整」只是紀錄，不算 */
+  const LG = { d: null, at: 0, err: '', loading: null, book: '', ym: '', view: 'list', q: '', cat: '', acct: '', f: null };
+  const LG_CUR = { TWD: 'NT$', CNY: '¥', USD: 'US$' };
+  const lgM = (n, cur, sign) => { const v = Math.abs(Math.round((+n || 0) * 100) / 100), s = n < 0 ? '-' : sign && n > 0 ? '+' : ''; return s + (LG_CUR[cur] || (cur || '') + ' ') + v.toLocaleString('en-US', { maximumFractionDigits: 2 }); };
+  const LG_K = [['e', '支出'], ['i', '收入'], ['r', '報銷'], ['f', '退款']];
+  const lgStore = (k, v) => { try { if (v !== undefined) localStorage.setItem(k, v); return localStorage.getItem(k); } catch (e) { return v ?? null; } };
+  let lgQmem = null;
+  const lgQ = (q) => {
+    if (q) { lgQmem = q; try { localStorage.setItem('kos.ledq', JSON.stringify(q)); } catch (e) { /* 只放記憶體 */ } return q; }
+    try { return JSON.parse(localStorage.getItem('kos.ledq') || 'null') || lgQmem || []; } catch (e) { return lgQmem || []; }
+  };
+  const lgDay = (r) => (r._d ||= ymd(new Date(r.t || 0)));
+  const lgBooks = () => [...(LG.d?.books || [])].sort((a, b) => (b.ord || 0) - (a.ord || 0));
+  const lgBook = (id) => LG.d?.books?.find((b) => b.id === id);
+  const lgAcct = (id) => LG.d?.accts?.find((a) => a.id === id);
+  function lgCats(book, k) {
+    const inc = k === 'i', l = (LG.d?.cats || []).filter((c) => c.book === book && !!c.inc === inc).sort((a, b) => (b.ord || 0) - (a.ord || 0));
+    return l.length ? l : [...new Set((LG.d?.recs || []).filter((r) => r.b === book && (r.k === 'i') === inc).map((r) => r.c).filter(Boolean))].map((name) => ({ name, subs: [] }));
+  }
+  SETS.lgBook = { manage: false, items: () => lgBooks().map((b) => ({ v: b.id, l: b.name })) };
+  SETS.lgCat = { manage: false, items: () => lgCats(LG.f?.b, LG.f?.k).map((c) => ({ v: c.name, l: c.name })) };
+  SETS.lgSub = { manage: false, items: () => [{ v: '', l: '—' }, ...((lgCats(LG.f?.b, LG.f?.k).find((c) => c.name === LG.f?.c)?.subs) || []).map((s) => ({ v: s, l: s }))] };
+  SETS.lgAcct = { manage: false, items: () => [{ v: '', l: '不指定帳戶' }, ...[...(LG.d?.accts || [])].filter((a) => !a.st || [LG.f?.a, LG.f?.from, LG.f?.to].includes(a.id)).sort((a, b) => (b.ord || 0) - (a.ord || 0)).map((a) => ({ v: a.id, l: a.name }))] };
+
+  async function loadLed(force) {
+    if (LG.loading) return LG.loading;
+    if (LG.d && !force && Date.now() - LG.at < 60000) return LG.d;
+    LG.loading = (async () => {
+      try {
+        const r = await fetch('/api/ledger', { cache: 'no-store' });
+        if (!r.ok) throw new Error(r.status);
+        const d = await r.json();
+        for (const k of ['books', 'accts', 'cats', 'recs', 'xfer', 'subs', 'subRecs', 'loans', 'loanRecs', 'savings', 'savRecs', 'rules']) d[k] ||= [];
+        d.budgets ||= {};
+        for (const op of lgQ()) lgApply(d, op);                       // 還沒送到主機的修改先疊上去
+        LG.d = d; LG.at = Date.now(); LG.err = '';
+        if (!lgBook(LG.book)) LG.book = lgBook(lgStore('kos.lgbook'))?.id || lgBooks()[0]?.id || '';
+      } catch (e) { LG.err = '連不到主機：帳本要連上主機才看得到。'; }
+      LG.loading = null;
+      return LG.d;
+    })();
+    return LG.loading;
+  }
+  function lgApply(d, op) {                          // 跟 server.py 的 ledger_ops 一樣的規則（畫面先改，主機收到再存）
+    if (!d) return;
+    if (op.op === 'put') {
+      const i = d.recs.findIndex((r) => r.id === op.item.id), it = { ...op.item };
+      if (i < 0) { it.own = 1; d.recs.push(it); } else { if (!d.recs[i].own) { it.ed = 1; delete it.own; } else it.own = 1; d.recs[i] = it; }
+    } else if (op.op === 'del') d.recs = d.recs.filter((r) => r.id !== op.id);
+    else if (op.op === 'rule') { const r = d.rules.find((x) => x.id === op.id); if (r) r.on = op.on ? 1 : 0; }
+    else if (op.op === 'adj') { const a = d.accts.find((x) => x.id === op.id); if (a) a.adj = op.adj; }
+    else if (op.op === 'lput') { const l = d[op.list] ||= [], i = l.findIndex((x) => x.id === op.item.id); if (i < 0) l.push({ ...op.item, own: 1 }); else l[i] = { ...op.item, ...(l[i].own ? { own: 1 } : {}) }; }
+    else if (op.op === 'ldel') d[op.list] = (d[op.list] || []).filter((x) => x.id !== op.id);
+    else if (op.op === 'cat_rename') {
+      for (const r of [...d.recs, ...d.rules]) if (r.b === op.book && (r.c || '') === op.from) r.c = op.to;
+      const bc = d.budgets[op.book]?.cats; if (bc && op.from in bc) { bc[op.to] = bc[op.from]; delete bc[op.from]; }
+    }
+    else if (op.op === 'rule_put') { const i = d.rules.findIndex((x) => x.id === op.item.id); if (i < 0) d.rules.push({ ...op.item, own: 1, ed: 1 }); else d.rules[i] = { ...d.rules[i], ...op.item, ed: 1 }; }
+    else if (op.op === 'rule_del') d.rules = d.rules.filter((x) => x.id !== op.id);
+    else if (op.op === 'sub_del') d.subs = d.subs.filter((x) => x.id !== op.id);
+    else if (op.op === 'sub_put') d.subs = [...d.subs.filter((x) => x.id !== op.item.id), op.item];
+    else if (op.op === 'budget') { if (op.total > 0 || Object.keys(op.cats || {}).length) d.budgets[op.book] = { total: op.total, cats: op.cats, ...(op.per === 'q' ? { per: 'q' } : {}) }; else delete d.budgets[op.book]; }
+  }
+  let lgBusy = false, lgTimer = null;
+  function lgSend(op) {
+    if (op.item) op.item = Object.fromEntries(Object.entries(op.item).filter(([k, v]) => !k.startsWith('_') && v !== undefined && v !== ''));
+    lgApply(LG.d, op); lgQ([...lgQ(), op]); lgFlush();
+  }
+  async function lgFlush() {
+    clearTimeout(lgTimer);
+    const q = lgQ(); if (lgBusy || !q.length) return;
+    lgBusy = true;
+    try {
+      const r = await fetch('/api/ledger/ops', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ops: q }) });
+      if (r.ok) { lgQ(lgQ().slice(q.length)); LG.fail = false; } else LG.fail = true;
+    } catch (e) { LG.fail = true; }   // 等一下再送
+    lgBusy = false;
+    if (lgQ().length) lgTimer = setTimeout(lgFlush, 5000);
+  }
+  function lgBal() {
+    const d = LG.d, now = Date.now(), b = {}, add = (a, v) => { if (a) b[a] = (b[a] || 0) + v; };
+    for (const a of d.accts) b[a.id] = (a.init || 0) + (a.adj || 0);
+    for (const r of d.recs) if (r.a && !r.ig && (r.t || 0) <= now) add(r.a, r.k === 'e' ? -(r.amt || 0) : (r.amt || 0));
+    for (const x of d.xfer) if ((x.t || 0) <= now && x.k !== 'adj') add(x.a, x.amt || 0);
+    for (const s of d.subRecs) if (s.a && (s.t || 0) <= now) add(s.a, -(s.amt || 0));
+    const open = new Set(d.loans.filter((l) => (l.st || 0) !== 2).map((l) => l.id));
+    for (const l of d.loans) if (open.has(l.id) && l.a) add(l.a, l.in ? (l.amt || 0) : -(l.amt || 0));
+    for (const r of d.loanRecs) if (open.has(r.loan) && r.a) add(r.a, r.more ? (r.amt || 0) : -(r.amt || 0));
+    return b;
+  }
+  const lgYm = () => (LG.ym ||= ymd(new Date()).slice(0, 7));
+  const lgRow = (r) => {
+    const a = lgAcct(r.a), neg = r.k === 'e';
+    return `<button type="button" class="lg-r" data-act="lg-edit" data-id="${esc(r.id)}"><span class="lg-c">${esc(r.c || '未分類')}${r.s ? `<small>${esc(r.s)}</small>` : ''}</span><span class="lg-n">${esc([r.n, a?.name].filter(Boolean).join(' · '))}</span><b class="${neg ? 'wl-out' : 'wl-in'}">${lgM(neg ? -(r.amt || 0) : (r.amt || 0), r.cur, !neg)}</b></button>`;
+  };
+  function lgListHtml() {
+    const d = LG.d, q = LG.q.trim().toLowerCase(), ym = lgYm();
+    let l = d.recs.filter((r) => r.b === LG.book);
+    if (q) l = l.filter((r) => [r.c, r.s, r.n, lgAcct(r.a)?.name, ...(r.tg || [])].some((x) => x && String(x).toLowerCase().includes(q)));
+    else l = l.filter((r) => lgDay(r).slice(0, 7) === ym && (!LG.cat || r.c === LG.cat));
+    l.sort((a, b) => (b.t || 0) - (a.t || 0));
+    const more = l.length > 200 ? l.length - 200 : 0; l = l.slice(0, 200);
+    let out = '', day = '';
+    for (const r of l) {
+      const k = lgDay(r);
+      if (k !== day) { day = k; const w = '日一二三四五六'[new Date(k + 'T12:00').getDay()]; out += `<div class="lg-day">${q ? k.slice(0, 4) + '/' : ''}${k.slice(5).replace('-', '/')} 週${w}</div>`; }
+      out += lgRow(r);
+    }
+    return (out || empty('NO RECORDS', q ? '找不到' : '這個月還沒有紀錄')) + (more ? `<p class="lg-more">還有 ${more} 筆，搜尋再精確一點</p>` : '');
+  }
+  function lgListTab() {
+    const d = LG.d, bk = lgBook(LG.book), cur = bk?.cur || 'TWD', ym = lgYm();
+    const mon = d.recs.filter((r) => r.b === LG.book && !r.ig && lgDay(r).slice(0, 7) === ym);
+    const sum = (k) => mon.reduce((n, r) => n + (r.k === k ? r.amt || 0 : 0), 0);
+    const exp = sum('e'), inc = sum('i'), back = sum('r') + sum('f');
+    const bud = d.budgets[LG.book] || {}, qs = Math.floor((+ym.slice(5) - 1) / 3) * 3;   // 每季預算：看這個月所在那一季
+    const inQ = (k) => k.slice(0, 4) === ym.slice(0, 4) && Math.floor((+k.slice(5, 7) - 1) / 3) * 3 === qs;
+    const scope = bud.per === 'q' ? d.recs.filter((r) => r.b === LG.book && !r.ig && inQ(lgDay(r))) : mon;
+    const net = {};
+    for (const r of scope) if (r.k !== 'i') net[r.c || '未分類'] = (net[r.c || '未分類'] || 0) + (r.k === 'e' ? 1 : -1) * (r.amt || 0);
+    const used = Object.values(net).reduce((n, v) => n + v, 0);
+    const cats = Object.entries(net).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    for (const c of Object.keys(bud.cats || {})) if (!net[c]) cats.push([c, 0]);
+    const top = Math.max(1, ...cats.map(([c, v]) => Math.max(v, bud.cats?.[c] || 0)));
+    const bar = (v, cap) => { const p = cap ? Math.min(100, v / cap * 100) : v / top * 100; return `<span class="lg-track"><i class="${cap && v > cap ? 'over' : ''}" style="width:${p.toFixed(1)}%"></i></span>`; };
+    return `
+      <div class="wl-stat"><span>支出<b class="wl-out">${lgM(-exp, cur)}</b></span><span>收入<b class="wl-in">${lgM(inc, cur, 1)}</b></span>${back ? `<span>報銷退款<b class="wl-in">${lgM(back, cur, 1)}</b></span>` : ''}</div>
+      ${bud.total ? `<div class="lg-bud"><span>${bud.per === 'q' ? `${ym.slice(0, 4)} Q${qs / 3 + 1} 預算` : '預算'} ${lgM(used, cur)} / ${lgM(bud.total, cur)}</span>${bar(used, bud.total)}</div>` : ''}
+      ${cats.length ? `<div class="lg-cats">${cats.map(([c, v]) => `<button type="button" class="lg-cat${LG.cat === c ? ' on' : ''}" data-act="lg-cat" data-c="${esc(c)}" aria-pressed="${LG.cat === c}"><span>${esc(c)}</span>${bar(v, bud.cats?.[c])}<b>${lgM(v, cur)}${bud.cats?.[c] ? `<small>/${lgM(bud.cats[c], cur)}</small>` : ''}</b></button>`).join('')}</div>` : ''}
+      <div class="lg-tools"><input class="in" id="lg-q" type="search" placeholder="搜尋備註、分類、帳戶" aria-label="搜尋帳本" autocomplete="off" value="${esc(LG.q)}"><button type="button" class="btn btn-mag btn-sm" data-act="lg-new">記一筆</button></div>
+      <div class="lg-list" id="lg-list">${lgListHtml()}</div>
+      <div class="lg-foot"><button type="button" class="btn btn-ghost btn-sm" data-act="lg-budget">預算</button><button type="button" class="btn btn-ghost btn-sm" data-act="lg-cats">分類</button><button type="button" class="btn btn-ghost btn-sm" data-act="lg-books">帳本</button></div>`;
+  }
+  function lgAcctTab() {
+    const d = LG.d, bal = lgBal(), byOrd = (a, b) => (b.ord || 0) - (a.ord || 0);
+    const live = d.accts.filter((a) => !a.st).sort(byOrd), dead = d.accts.filter((a) => a.st).sort(byOrd);   // st 1 停用、2 封存：記帳本不列、不算進總額
+    const tot = {};
+    for (const a of live) if (!a.out) { const t = tot[a.cur] ||= { has: 0, owe: 0 }; const v = bal[a.id] || 0; if (v >= 0) t.has += v; else t.owe -= v; }
+    const row = (a) => {
+      const v = bal[a.id] || 0, open = LG.acct === a.id;
+      const moves = open ? [...d.recs.filter((r) => r.a === a.id).map((r) => ({ id: r.id, act: 'lg-edit', t: r.t, l: [r.c, r.s, r.n].filter(Boolean).join(' · '), v: (r.k === 'e' ? -1 : 1) * (r.amt || 0), cur: r.cur, dim: r.ig })),
+        ...d.xfer.filter((x) => x.a === a.id).map((x) => ({ id: x.id, act: 'lg-xedit', t: x.t, l: x.k === 'adj' ? '餘額調整（不計）' : x.k === 'fee' ? '手續費' : `轉帳 ${x.amt < 0 ? '→' : '←'} ${lgAcct(x.ca)?.name || ''}${x.n ? ' · ' + x.n : ''}`, v: x.amt || 0, cur: x.cur, dim: x.k === 'adj' }))]
+        .filter((m) => (m.t || 0) <= Date.now()).sort((x, y) => (y.t || 0) - (x.t || 0)).slice(0, 40) : [];
+      return `<button type="button" class="lg-acct${open ? ' on' : ''}${a.out ? ' out' : ''}" data-act="lg-acct" data-id="${esc(a.id)}" aria-expanded="${open}"><span>${esc(a.name)}${a.credit ? `<small>信用卡${a.limit ? ' · 額度 ' + lgM(a.limit, a.cur) : ''}</small>` : ''}</span><b class="${v < 0 ? 'wl-out' : ''}">${lgM(v, a.cur)}</b></button>${open ? `
+        <div class="lg-detail">
+          <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-aedit" data-id="${esc(a.id)}">編輯帳戶</button><button type="button" class="btn btn-ghost btn-sm" data-act="lg-xnew" data-id="${esc(a.id)}">轉帳</button></div>
+          ${moves.map((m) => `<button type="button" class="lg-mv${m.dim ? ' dim' : ''}" data-act="${m.act}" data-id="${esc(m.id)}"><span class="wl-at">${fmtAt(m.t)}</span><span class="lg-n">${esc(m.l)}</span><b class="${m.v < 0 ? 'wl-out' : 'wl-in'}">${lgM(m.v, m.cur, 1)}</b></button>`).join('') || empty('NO RECORDS', '沒有紀錄')}
+        </div>` : ''}`;
+    };
+    return `<div class="lg-net">${Object.entries(tot).map(([c, t]) => `<span>${c === 'TWD' ? '台幣' : c === 'CNY' ? '人民幣' : c}淨資產<b>${lgM(t.has - t.owe, c)}</b><small>資產 ${lgM(t.has, c)}・負債 ${lgM(t.owe, c)}</small></span>`).join('')}</div>
+      <div class="lg-accts">${live.map(row).join('')}</div>
+      ${dead.length ? `<details class="lg-dead"${dead.some((a) => a.id === LG.acct) ? ' open' : ''}><summary>停用、封存 ${dead.length} 個</summary><div class="lg-accts">${dead.map(row).join('')}</div></details>` : ''}
+      <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-anew">新增帳戶</button><button type="button" class="btn btn-ghost btn-sm" data-act="lg-xnew">轉帳</button></div>`;
+  }
+  const lgRName = (r) => r.n?.trim() || r.s?.trim() || r.c || '（未命名）';
+  const lgYmd = (t) => (t ? ymd(new Date(t)).replace(/-/g, '/') : '');
+  function lgFixTab() {
+    const d = LG.d, now = Date.now();
+    const rules = [...d.rules].sort((a, b) => (b.on || 0) - (a.on || 0) || (b.amt || 0) - (a.amt || 0));
+    const subs = [...d.subs].sort((a, b) => (b.end || 9e15) - (a.end || 9e15));
+    const on = rules.filter((r) => r.on), cur = on[0]?.cur || 'TWD';
+    return `${on.length ? `<p class="rt-sub">每月固定 ${lgM(on.reduce((n, r) => n + (r.k === 'e' ? r.amt || 0 : 0), 0), cur)}，到日子自動記一筆。</p>` : ''}
+      <div class="lg-accts">${rules.map((r) => `<div class="lg-fix${r.on ? '' : ' off'}"><button type="button" class="lg-fixb" data-act="lg-redit" data-id="${esc(r.id)}"><span>${esc(lgRName(r))}<small>每月 ${r.day || 1} 日${lgAcct(r.a) ? ' · ' + esc(lgAcct(r.a).name) : ''}${lgBook(r.b) ? ' · ' + esc(lgBook(r.b).name) : ''}${r.n?.trim() && r.s ? ' · ' + esc(r.s.trim()) : ''}</small></span><b class="${r.k === 'i' ? 'wl-in' : ''}">${lgM(r.amt, r.cur)}</b></button><div class="seg">${[[1, '開'], [0, '停']].map(([v, l]) => `<button type="button" data-act="lg-rule" data-id="${esc(r.id)}" data-v="${v}" class="${(r.on ? 1 : 0) === v ? 'on' : ''}" aria-pressed="${(r.on ? 1 : 0) === v}" aria-label="${l}：${esc(lgRName(r))}">${l}</button>`).join('')}</div></div>`).join('') || empty('NO RULES', '沒有固定支出')}</div>
+      <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-rnew">新增固定支出</button></div>
+      <h4 class="wl-h">訂閱</h4><div class="lg-accts">${subs.map((s) => { const end = s.end && s.end < now; return `<div class="lg-fix${end ? ' off' : ''}"><button type="button" class="lg-fixb" data-act="lg-sedit" data-id="${esc(s.id)}"><span>${esc(s.name)}<small>${esc(s.per || '')}${lgAcct(s.a) ? ' · ' + esc(lgAcct(s.a).name) : ''}${end ? ' · ' + lgYmd(s.end) + ' 截止' : ''}</small></span><b>${lgM(s.amt, s.cur)}</b></button><button type="button" class="x" data-act="lg-sdel" data-id="${esc(s.id)}" aria-label="刪除訂閱：${esc(s.name)}">X</button></div>`; }).join('') || empty('NO SUBS', '沒有訂閱')}</div>
+      <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-snew">新增訂閱</button></div>`;
+  }
+  const lgLeft = (l) => LG.d.loanRecs.filter((r) => r.loan === l.id).reduce((n, r) => n + (r.more === !!l.in ? 1 : -1) * (r.amt || 0), l.amt || 0);
+  const lgSaved = (s) => LG.d.savRecs.filter((r) => r.sav === s.id).reduce((n, r) => n + (r.amt || 0), s.base || 0);
+  function lgLoanTab() {
+    const d = LG.d;
+    const loans = d.loans.map((l) => ({ l, v: lgLeft(l), done: (l.st || 0) === 2 })).sort((a, b) => a.done - b.done || (b.l.t || 0) - (a.l.t || 0));
+    const sav = [...d.savings].sort((a, b) => (b.ord || 0) - (a.ord || 0)).map((s) => ({ s, v: lgSaved(s) }));
+    return `<h4 class="wl-h">借貸</h4><div class="lg-accts">${loans.map(({ l, v, done }) => `<button type="button" class="lg-fix lg-fixb${done ? ' off' : ''}" data-act="lg-loan" data-id="${esc(l.id)}"><span>${esc(l.who || '')}<small>${l.in ? '借入' : '借出'}${l.t ? ' · ' + lgYmd(l.t) : ''}${l.end ? ' → ' + lgYmd(l.end) : ''}${done ? ' · 已結清' : ''}</small></span><b class="${l.in ? 'wl-out' : 'wl-in'}">${lgM(v, l.cur)}</b></button>`).join('') || empty('NO LOANS', '沒有借貸')}</div>
+      <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-lnew">新增借貸</button></div>
+      <h4 class="wl-h">存錢目標</h4><div class="lg-accts">${sav.map(({ s, v }) => `<button type="button" class="lg-sav" data-act="lg-sav" data-id="${esc(s.id)}"><span>${esc(s.name)}<b>${lgM(v, s.cur)}${s.goal ? `<small> / ${lgM(s.goal, s.cur)}</small>` : ''}</b></span>${s.goal ? `<span class="lg-track"><i style="width:${Math.min(100, Math.max(0, v / s.goal * 100)).toFixed(1)}%"></i></span>` : ''}</button>`).join('') || empty('NO GOALS', '沒有存錢目標')}</div>
+      <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-vnew">新增存錢目標</button></div>`;
+  }
+  function ledTab(again) {
+    if (!LG.d) {
+      if (!LG.err) loadLed().then(again);
+      return LG.err ? `<p class="wl-err" role="alert">${esc(LG.err)}</p><div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-retry">重試</button></div>` : empty('LOADING', '讀取帳本中…');
+    }
+    if (Date.now() - LG.at > 60000 && !LG.loading) loadLed(true).then(again);    // 別台改過：背景重抓一次
+    if (!LG.d.recs.length) return `${empty('NO LEDGER', '還沒有匯入帳本')}<div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-import">匯入記帳本</button><input type="file" id="lg-file" accept=".xlsx" hidden></div>`;
+    const [y, m] = lgYm().split('-'), V = [['list', '明細'], ['acct', '帳戶'], ['fix', '固定'], ['loan', '借貸']];
+    const body = LG.view === 'acct' ? lgAcctTab() : LG.view === 'fix' ? lgFixTab() : LG.view === 'loan' ? lgLoanTab() : lgListTab();
+    return `
+      <div class="lg-bar">${LG.view === 'list' ? `${selBtn('lgBook', LG.book, 'data-lg="book" aria-label="帳本"', { sm: true })}<span class="lg-mon"><button type="button" data-act="lg-mon" data-d="-1" aria-label="上個月">◀</button><b>${y}/${m}</b><button type="button" data-act="lg-mon" data-d="1" aria-label="下個月">▶</button></span>` : ''}
+        <div class="seg lg-views" role="group" aria-label="帳本內容">${V.map(([k, l]) => `<button type="button" data-act="lg-view" data-v="${k}" class="${LG.view === k ? 'on' : ''}" aria-pressed="${LG.view === k}">${l}</button>`).join('')}</div></div>
+      ${LG.fail && lgQ().length ? `<p class="rt-sub warn">${lgQ().length} 筆修改還沒送到主機，連上後會自動送出。</p>` : ''}
+      ${body}
+      ${LG.view === 'acct' ? `<div class="lg-foot"><button type="button" class="btn btn-ghost btn-sm" data-act="lg-import">匯入記帳本</button><input type="file" id="lg-file" accept=".xlsx" hidden></div>` : ''}`;
+  }
+  /* 錢包視窗裡帳本分頁的按鈕；回傳 true＝處理過了 */
+  function lgClick(el, act, render, ctl) {
+    if (act === 'lg-view') { LG.view = el.dataset.v; LG.acct = ''; render(); }
+    else if (act === 'lg-mon') { const [y, m] = lgYm().split('-').map(Number), d = new Date(y, m - 1 + +el.dataset.d, 1); LG.ym = ymd(d).slice(0, 7); LG.cat = ''; render(); }
+    else if (act === 'lg-cat') { LG.cat = LG.cat === el.dataset.c ? '' : el.dataset.c; render(); }
+    else if (act === 'lg-acct') { LG.acct = LG.acct === el.dataset.id ? '' : el.dataset.id; render(); }
+    else if (act === 'lg-rule') { const on = el.dataset.v === '1'; lgSend({ op: 'rule', id: el.dataset.id, on }); on ? sfx.check() : sfx.uncheck(); render(); }
+    else if (act === 'lg-retry') { LG.err = ''; render(); }
+    else if (act === 'lg-import') box.querySelector('#lg-file')?.click();
+    else if (act === 'lg-new') { ctl.close(); openLedEdit(null); }
+    else if (act === 'lg-edit') { const r = LG.d.recs.find((x) => x.id === el.dataset.id); if (r) { ctl.close(); openLedEdit(r); } }
+    else if (act === 'lg-budget') { ctl.close(); openLedBudget(); }
+    else if (act === 'lg-rnew') { ctl.close(); openLedRule(null); }
+    else if (act === 'lg-aedit' || act === 'lg-anew') { ctl.close(); openLedAcct(act === 'lg-aedit' ? lgAcct(el.dataset.id) : null); }
+    else if (act === 'lg-xnew') { ctl.close(); openLedXfer(null, el.dataset.id); }
+    else if (act === 'lg-xedit') { const x = LG.d.xfer.find((y) => y.id === el.dataset.id); if (x) { ctl.close(); openLedXfer(x); } }
+    else if (act === 'lg-sedit' || act === 'lg-snew') { ctl.close(); openLedSub(LG.d.subs.find((y) => y.id === el.dataset.id) || null); }
+    else if (act === 'lg-loan' || act === 'lg-lnew') { ctl.close(); openLedLoan(LG.d.loans.find((y) => y.id === el.dataset.id) || null); }
+    else if (act === 'lg-sav' || act === 'lg-vnew') { ctl.close(); openLedSav(LG.d.savings.find((y) => y.id === el.dataset.id) || null); }
+    else if (act === 'lg-cats') { ctl.close(); openLedCats(); }
+    else if (act === 'lg-books') { ctl.close(); openLedBooks(); }
+    else if (act === 'lg-redit') { const r = LG.d.rules.find((x) => x.id === el.dataset.id); if (r) { ctl.close(); openLedRule(r); } }
+    else if (act === 'lg-sdel') {
+      const sub = LG.d.subs.find((x) => x.id === el.dataset.id); if (!sub) return true;
+      lgSend({ op: 'sub_del', id: sub.id }); sfx.uncheck(); render();
+      toast(`已刪除訂閱「${sub.name}」`, () => { lgSend({ op: 'sub_put', item: sub }); if (modalCtl === ctl) render(); });
+    }
+    else return false;
+    return true;
+  }
+  async function lgImport(file, render) {
+    if (!file) return;
+    toast('匯入中…', null, 20000);
+    try {
+      const r = await fetch('/api/ledger/import', { method: 'POST', body: file }), j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || '匯入失敗（' + r.status + '）');
+      await loadLed(true);
+      toast(`匯入完成：新增 ${j.add} 筆、更新 ${j.upd} 筆${j.gone ? `、記帳本刪掉的 ${j.gone} 筆拿掉` : ''}`);
+    } catch (e) { sfx.deny(); toast(e.message && !/fetch/i.test(e.message) ? e.message : '連不到主機，等一下再匯入'); }
+    render();
+  }
+  function lgAdj(f, render) {
+    const a = lgAcct(f.dataset.id), want = +f.bal.value;
+    if (!a || f.bal.value === '' || !isFinite(want)) { sfx.deny(); return; }
+    const diff = Math.round((want - (lgBal()[a.id] || 0)) * 100) / 100;
+    lgSend({ op: 'adj', id: a.id, adj: Math.round(((a.adj || 0) + diff) * 100) / 100 });
+    sfx.check(); render(); toast(`${a.name} 校正為 ${lgM(want, a.cur)}`);
+  }
+  function openLedEdit(rec) {
+    const now = new Date(), t0 = rec ? new Date(rec.t) : now;
+    const f = LG.f = rec ? { k: rec.k || 'e', b: rec.b, c: rec.c || '', s: rec.s || '', a: rec.a || '', amt: rec.amt ?? '', d: ymd(t0), tm: lgHm(rec.t), n: rec.n || '', tg: (rec.tg || []).join('、'), ig: !!rec.ig }
+      : { k: 'e', b: LG.book, c: '', s: '', a: (LG.view === 'acct' && LG.acct) || lgStore('kos.lgacct') || '', amt: '', d: ymd(now), tm: '', n: '', tg: '', ig: false };
+    if (!lgAcct(f.a)) f.a = '';
+    let err = '';
+    const fix = () => { const cs = lgCats(f.b, f.k); if (!cs.some((c) => c.name === f.c)) { f.c = cs[0]?.name || ''; f.s = ''; } if (f.s && !(cs.find((c) => c.name === f.c)?.subs || []).includes(f.s)) f.s = ''; };
+    const grab = () => { const fm = box.querySelector('form'); if (fm) { f.amt = fm.amt.value; f.n = fm.n.value; f.tm = fm.tm.value; f.tg = fm.tg.value; } };
+    const back = () => { ctl.close(); openWallet('led'); };
+    const render = () => {
+      fix();
+      box.innerHTML = `
+        <div class="rt-head">LEDGER</div>
+        <h3 class="rt-title">${rec ? '編輯' : '記一筆'}</h3>
+        <form class="lg-form" data-form="lg-rec">
+          <div class="seg lg-kind" role="group" aria-label="收支">${LG_K.map(([k, l]) => `<button type="button" data-act="lg-k" data-v="${k}" class="${f.k === k ? 'on' : ''}" aria-pressed="${f.k === k}">${l}</button>`).join('')}</div>
+          <label class="lg-f"><span>金額</span><input class="in" name="amt" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(f.amt)}" data-enter="submit" aria-label="金額"></label>
+          <div class="lg-f"><span>日期</span>${dateBtn(f.d, 'data-lg="d" aria-label="日期"')}</div>
+          <label class="lg-f"><span>時間</span><input class="in" name="tm" type="time" value="${esc(f.tm)}" aria-label="時間"></label>
+          <div class="lg-f"><span>帳本</span>${selBtn('lgBook', f.b, 'data-lg="b" aria-label="帳本"')}</div>
+          <div class="lg-f"><span>分類</span>${selBtn('lgCat', f.c, 'data-lg="c" aria-label="分類"')}</div>
+          <div class="lg-f"><span>子分類</span>${selBtn('lgSub', f.s, 'data-lg="s" aria-label="子分類"')}</div>
+          <div class="lg-f"><span>帳戶</span>${selBtn('lgAcct', f.a, 'data-lg="a" aria-label="帳戶"')}</div>
+          <label class="lg-f"><span>備註</span><textarea class="in auto" name="n" rows="1" aria-label="備註">${esc(f.n)}</textarea></label>
+          <label class="lg-f"><span>標籤</span><input class="in" name="tg" value="${esc(f.tg)}" placeholder="用頓號分開" aria-label="標籤" autocomplete="off"></label>
+          <div class="lg-f"><span></span><button type="button" class="ckline" data-act="lg-ig" aria-pressed="${f.ig}"><span class="chk ${f.ig ? 'on' : ''}"></span>不算進收支和餘額</button></div>
+          ${err ? `<p class="wl-err" role="alert">${esc(err)}</p>` : ''}
+          <div class="rt-foot">${rec ? '<button type="button" class="btn btn-ghost danger" data-act="lg-del">刪除</button>' : ''}<span class="sp"></span><button type="button" class="btn btn-ghost" data-act="close">取消</button><button class="btn" data-novoice>儲存</button></div>
+        </form>`;
+    };
+    const ctl = openModal('wl', {
+      dismiss: () => true, render, onClose: (r) => { if (r === 'cancel') setTimeout(() => openWallet('led'), 0); },
+      click(e) {
+        const el = e.target.closest('[data-act]'); if (!el) return;
+        const act = el.dataset.act;
+        if (act === 'close') back();
+        else if (act === 'lg-k') { grab(); f.k = el.dataset.v; render(); }
+        else if (act === 'lg-ig') { grab(); f.ig = !f.ig; render(); }
+        else if (act === 'lg-del') {
+          const old = LG.d.recs.find((x) => x.id === rec.id); lgSend({ op: 'del', id: rec.id }); sfx.uncheck(); back();
+          if (old) toast(`已刪除「${old.c || ''} ${lgM(old.amt, old.cur)}」`, () => { lgSend({ op: 'put', item: old }); if (modalCtl && LG.view === 'list') modalCtl.rerender(); });
+        }
+      },
+      change(e) {
+        const el = e.target.closest('[data-lg]'); if (!el) return;
+        grab(); f[el.dataset.lg] = el.value;
+        if (el.dataset.lg === 'c') f.s = '';
+        render();
+      },
+      submit(e) {
+        e.preventDefault(); grab();
+        const amt = Math.round(+f.amt * 100) / 100, bk = lgBook(f.b);
+        if (!(amt > 0)) err = '金額要大於 0。';
+        else if (!bk) err = '請選帳本。';
+        else err = '';
+        if (err) { sfx.deny(); render(); return box.querySelector('[name="amt"]')?.focus(); }
+        const t = lgT(f.d, f.tm || lgHm(rec?.t)), tg = [...new Set(f.tg.split(/[,，、\s]+/).map((x) => x.trim()).filter(Boolean))];
+        const item = { ...(rec || {}), id: rec?.id || uid('L'), b: f.b, k: f.k, c: f.c, s: f.s, a: f.a, cur: (rec && rec.b === f.b ? rec.cur : null) || bk.cur || 'TWD', amt, t, n: f.n.trim(), tg: tg.length ? tg : undefined, ig: f.ig ? 1 : undefined };
+        delete item._d; delete item.own; delete item.ed;
+        if (!rec && f.a) lgStore('kos.lgacct', f.a);
+        if (LG.view === 'list') { LG.book = f.b; LG.ym = f.d.slice(0, 7); LG.cat = ''; LG.q = ''; }
+        lgSend({ op: 'put', item }); sfx.check(); back();
+        toast(`${rec ? '已更新' : '已記'}「${f.c} ${lgM(f.k === 'e' ? -amt : amt, item.cur)}」`);
+      }
+    });
+  }
+  /* ══════════ 帳本的編輯視窗（帳戶、轉帳、訂閱、借貸、存錢、帳本、分類）══════════
+     lgForm：共用的表單。欄位 { k, l, t: text|num|date|time|sel|seg|chk|area, set（sel 用的 SETS 名稱）, opts [[值, 字]], ph, show }
+     save(f) 回傳錯誤字串就停在表單；del() 回傳字串＝不能刪的原因。改動都走 lput／ldel（server.py ledger_ops） */
+  const lgHm = (t) => { const d = new Date(t || Date.now()); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+  const lgT = (dv, tm) => { const [Y, M, D] = (dv || ymd(new Date())).split('-').map(Number), [h, m] = (tm || '12:00').split(':').map(Number); return new Date(Y, M - 1, D, h || 0, m || 0).getTime(); };
+  const lgN = (v) => (v === '' || v == null || !isFinite(+v) ? undefined : Math.round(+v * 100) / 100);
+  const lgDate = (v) => (v ? lgT(v, '00:00') : undefined);
+  const lgPure = (o) => Object.fromEntries(Object.entries(o).filter(([k, v]) => v !== undefined && v !== '' && k !== 'own' && k !== 'ed' && !k.startsWith('_')));
+  const lgRe = () => { if (modalCtl && box.querySelector('.lg-bar')) modalCtl.rerender(); };
+  const lgBack = (view) => () => { if (view) LG.view = view; openWallet('led'); };
+  function lgForm(o) {
+    const f = LG.f = o.f;
+    let err = '';
+    const grab = () => { for (const i of box.querySelectorAll('.lg-form [name]')) f[i.name] = i.value; };
+    const fld = (x) => {
+      const v = f[x.k] ?? '';
+      if (x.t === 'sel') return `<div class="lg-f"><span>${x.l}</span>${selBtn(x.set, String(v), `data-lg="${x.k}" aria-label="${x.l}"`)}</div>`;
+      if (x.t === 'date') return `<div class="lg-f"><span>${x.l}</span>${dateBtn(v, `data-lg="${x.k}" aria-label="${x.l}"`)}</div>`;
+      if (x.t === 'seg') return `<div class="lg-f"><span>${x.l}</span><div class="seg lg-seg" role="group" aria-label="${x.l}">${x.opts.map(([ov, ol]) => `<button type="button" data-act="lgf-seg" data-k="${x.k}" data-v="${esc(ov)}" class="${String(v) === String(ov) ? 'on' : ''}" aria-pressed="${String(v) === String(ov)}">${esc(ol)}</button>`).join('')}</div></div>`;
+      if (x.t === 'chk') return `<div class="lg-f"><span></span><button type="button" class="ckline" data-act="lgf-chk" data-k="${x.k}" aria-pressed="${!!v}"><span class="chk ${v ? 'on' : ''}"></span>${x.l}</button></div>`;
+      if (x.t === 'area') return `<label class="lg-f"><span>${x.l}</span><textarea class="in auto" name="${x.k}" rows="${x.rows || 1}" placeholder="${esc(x.ph || '')}" aria-label="${x.l}">${esc(v)}</textarea></label>`;
+      return `<label class="lg-f"><span>${x.l}</span><input class="in" name="${x.k}" type="${x.t === 'num' ? 'number' : x.t === 'time' ? 'time' : 'text'}" ${x.t === 'num' ? 'inputmode="decimal" step="any"' : ''} value="${esc(v)}" placeholder="${esc(x.ph || '')}" aria-label="${x.l}" autocomplete="off"></label>`;
+    };
+    const render = () => {
+      box.innerHTML = `<div class="rt-head">LEDGER</div><h3 class="rt-title">${esc(o.title)}</h3>
+        <form class="lg-form" data-form="lg-gen">${o.fields().filter((x) => x.show !== false).map(fld).join('')}${o.extra ? o.extra() : ''}
+          ${err ? `<p class="wl-err" role="alert">${esc(err)}</p>` : ''}
+          <div class="rt-foot">${o.del ? '<button type="button" class="btn btn-ghost danger" data-act="lgf-del">刪除</button>' : ''}<span class="sp"></span><button type="button" class="btn btn-ghost" data-act="close">${o.save ? '取消' : '完成'}</button>${o.save ? '<button class="btn" data-novoice>儲存</button>' : ''}</div>
+        </form>`;
+    };
+    const ctl = openModal('wl', {
+      dismiss: () => true, render, onClose: (r) => { if (r === 'cancel') setTimeout(o.back, 0); },
+      click(e) {
+        const el = e.target.closest('[data-act]'); if (!el) return;
+        const act = el.dataset.act;
+        if (act === 'close') { ctl.close(); o.back(); }
+        else if (act === 'lgf-seg') { grab(); f[el.dataset.k] = el.dataset.v; o.change?.(el.dataset.k); render(); }
+        else if (act === 'lgf-chk') { grab(); f[el.dataset.k] = !f[el.dataset.k]; render(); }
+        else if (act === 'lgf-del') { const why = o.del(); if (typeof why === 'string') { err = why; sfx.deny(); render(); } else { sfx.uncheck(); ctl.close(); o.back(); } }
+        else if (o.act) { grab(); o.act(act, el, () => ctl.close()); }
+      },
+      change(e) { const el = e.target.closest('[data-lg]'); if (!el) return; grab(); f[el.dataset.lg] = el.value; o.change?.(el.dataset.lg); render(); },
+      submit(e) {
+        e.preventDefault(); if (!o.save) return; grab();
+        err = o.save(f) || '';
+        if (err) { sfx.deny(); render(); return; }
+        sfx.check(); ctl.close(); o.back();
+      }
+    });
+    return ctl;
+  }
+  const lgCurs = (c) => [...new Set(['TWD', 'CNY', 'USD', c].filter(Boolean))].map((x) => [x, x]);
+  function openLedAcct(a) {
+    const bal = a ? Math.round((lgBal()[a.id] || 0) * 100) / 100 : 0;
+    lgForm({
+      title: a ? '編輯帳戶' : '新增帳戶', back: lgBack('acct'),
+      f: { name: a?.name || '', cur: a?.cur || lgBook(LG.book)?.cur || 'TWD', credit: a?.credit ? '1' : '0', limit: a?.limit ?? '', stmt: a?.stmt ?? '', bill: a?.bill ?? '', init: a?.init ?? '', bal: a ? bal : '', st: String(a?.st || 0), out: !!a?.out },
+      fields: () => { const f = LG.f, cc = f.credit === '1'; return [
+        { k: 'name', l: '名稱', t: 'text' },
+        { k: 'cur', l: '幣別', t: 'seg', opts: lgCurs(a?.cur) },
+        { k: 'credit', l: '類型', t: 'seg', opts: [['0', '一般'], ['1', '信用卡']] },
+        { k: 'limit', l: '額度', t: 'num', show: cc }, { k: 'stmt', l: '結帳日', t: 'num', show: cc }, { k: 'bill', l: '繳款日', t: 'num', show: cc },
+        { k: 'init', l: '起始餘額', t: 'num', ph: '0' },
+        { k: 'bal', l: '目前餘額', t: 'num', show: !!a },
+        { k: 'st', l: '狀態', t: 'seg', opts: [['0', '使用中'], ['1', '停用'], ['2', '封存']] },
+        { k: 'out', l: '不算進淨資產', t: 'chk' }]; },
+      save(f) {
+        const name = f.name.trim(); if (!name) return '請填名稱。';
+        const cc = f.credit === '1', item = lgPure({ ...(a || {}), id: a?.id || uid('A'), name, cur: f.cur, credit: cc || undefined, limit: cc ? lgN(f.limit) : undefined,
+          stmt: cc ? lgN(f.stmt) : undefined, bill: cc ? lgN(f.bill) : undefined, init: lgN(f.init), st: +f.st || undefined, out: f.out || undefined, ord: a?.ord ?? Date.now() / 1000 });
+        lgSend({ op: 'lput', list: 'accts', item });
+        if (a && lgN(f.bal) !== undefined && lgN(f.bal) !== bal) {      // 改了目前餘額：差多少記在校正（adj）
+          const now = bal + (lgN(f.init) || 0) - (a.init || 0);
+          lgSend({ op: 'adj', id: a.id, adj: Math.round(((a.adj || 0) + lgN(f.bal) - now) * 100) / 100 });
+        }
+        if (!a) LG.acct = item.id;
+        toast(`${a ? '已更新' : '已新增'}帳戶「${name}」`);
+      },
+      del: a && (() => {
+        lgSend({ op: 'ldel', list: 'accts', id: a.id }); if (LG.acct === a.id) LG.acct = '';
+        toast(`已刪除帳戶「${a.name}」，紀錄還在`, () => { lgSend({ op: 'lput', list: 'accts', item: lgPure(a) }); lgRe(); });
+      })
+    });
+  }
+  function openLedXfer(x, from) {
+    const d = LG.d, pair = x?.cp ? d.xfer.find((y) => y.id === x.cp) : null, one = x && !pair && x.k !== 't';
+    const out = pair ? (x.amt < 0 ? x : pair) : x, inn = pair ? (x.amt < 0 ? pair : x) : null;
+    lgForm({
+      title: !x ? '轉帳' : one ? '編輯' + (x.k === 'adj' ? '餘額調整' : '手續費') : '編輯轉帳', back: lgBack('acct'),
+      f: one ? { k: x.k, a: x.a, amt: x.k === 'adj' ? x.amt : Math.abs(x.amt || 0), d: ymd(new Date(x.t)), tm: lgHm(x.t), n: x.n || '' }
+        : { from: out?.a || from || '', to: inn?.a || out?.ca || '', amt: out ? Math.abs(out.amt || 0) : '', d: ymd(new Date(out?.t || Date.now())), tm: lgHm(out?.t), n: out?.n || '' },
+      fields: () => (one ? [
+        { k: 'k', l: '類型', t: 'seg', opts: [['fee', '手續費'], ['adj', '餘額調整（不計）']] },
+        { k: 'a', l: '帳戶', t: 'sel', set: 'lgAcct' }, { k: 'amt', l: '金額', t: 'num' }] : [
+        { k: 'from', l: '從', t: 'sel', set: 'lgAcct' }, { k: 'to', l: '到', t: 'sel', set: 'lgAcct' }, { k: 'amt', l: '金額', t: 'num' }])
+        .concat([{ k: 'd', l: '日期', t: 'date' }, { k: 'tm', l: '時間', t: 'time' }, { k: 'n', l: '備註', t: 'area' }]),
+      save(f) {
+        const amt = lgN(f.amt), t = lgT(f.d, f.tm), n = f.n.trim() || undefined;
+        if (one) {
+          if (!amt || !lgAcct(f.a)) return '請填帳戶和金額。';
+          lgSend({ op: 'lput', list: 'xfer', item: lgPure({ ...x, k: f.k, a: f.a, cur: lgAcct(f.a).cur, amt: f.k === 'adj' ? amt : -Math.abs(amt), t, n }) });
+          return;
+        }
+        if (!(amt > 0)) return '金額要大於 0。';
+        if (!lgAcct(f.from) || !lgAcct(f.to) || f.from === f.to) return '請選兩個不同的帳戶。';
+        const i1 = out?.id || uid('X'), i2 = inn?.id || uid('X');
+        lgSend({ op: 'lput', list: 'xfer', item: lgPure({ ...(out || {}), id: i1, k: 't', a: f.from, ca: f.to, cp: i2, cur: lgAcct(f.from).cur, amt: -amt, t, n }) });
+        lgSend({ op: 'lput', list: 'xfer', item: lgPure({ ...(inn || {}), id: i2, k: 't', a: f.to, ca: f.from, cp: i1, cur: lgAcct(f.to).cur, amt, t, n }) });
+        toast(`${x ? '已更新' : '已記'}轉帳 ${lgM(amt, lgAcct(f.from).cur)}`);
+      },
+      del: x && (() => {
+        const gone = [out, inn].filter(Boolean);
+        for (const g of gone) lgSend({ op: 'ldel', list: 'xfer', id: g.id });
+        toast('已刪除' + (one ? '' : '轉帳'), () => { for (const g of gone) lgSend({ op: 'lput', list: 'xfer', item: lgPure(g) }); lgRe(); });
+      })
+    });
+  }
+  function openLedSub(s) {
+    lgForm({
+      title: s ? '編輯訂閱' : '新增訂閱', back: lgBack('fix'),
+      f: { name: s?.name || '', amt: s?.amt ?? '', per: s?.per || '每月', b: s?.b || LG.book, a: s?.a || '', t: s?.t ? ymd(new Date(s.t)) : ymd(new Date()), end: s?.end ? ymd(new Date(s.end)) : '' },
+      fields: () => [{ k: 'name', l: '名稱', t: 'text' }, { k: 'amt', l: '金額', t: 'num' }, { k: 'per', l: '週期', t: 'seg', opts: ['每週', '每月', '每季', '每年'].map((p) => [p, p]) },
+        { k: 'b', l: '帳本', t: 'sel', set: 'lgBook' }, { k: 'a', l: '帳戶', t: 'sel', set: 'lgAcct' }, { k: 't', l: '開始', t: 'date' }, { k: 'end', l: '截止', t: 'date' }],
+      save(f) {
+        const name = f.name.trim(); if (!name) return '請填名稱。';
+        if (!(lgN(f.amt) > 0)) return '金額要大於 0。';
+        lgSend({ op: 'lput', list: 'subs', item: lgPure({ ...(s || {}), id: s?.id || uid('S'), name, amt: lgN(f.amt), per: f.per, b: f.b, a: f.a || undefined, cur: lgAcct(f.a)?.cur || lgBook(f.b)?.cur || 'TWD', t: lgDate(f.t), end: lgDate(f.end) }) });
+        toast(`${s ? '已更新' : '已新增'}訂閱「${name}」`);
+      },
+      del: s && (() => { lgSend({ op: 'ldel', list: 'subs', id: s.id }); toast(`已刪除訂閱「${s.name}」`, () => { lgSend({ op: 'lput', list: 'subs', item: lgPure(s) }); lgRe(); }); })
+    });
+  }
+  function openLedLoan(l) {
+    const recs = () => LG.d.loanRecs.filter((r) => r.loan === l?.id).sort((a, b) => (b.t || 0) - (a.t || 0));
+    const lbl = (r) => (l.in ? (r.more ? '再借入' : '還款') : (r.more ? '收款' : '再借出'));
+    lgForm({
+      title: l ? '編輯借貸' : '新增借貸', back: lgBack('loan'),
+      f: { who: l?.who || '', in: l ? (l.in ? '1' : '0') : '1', amt: l?.amt ?? '', a: l?.a || '', t: ymd(new Date(l?.t || Date.now())), end: l?.end ? ymd(new Date(l.end)) : '', n: l?.n || '', done: (l?.st || 0) === 2, cur: l?.cur || lgBook(LG.book)?.cur || 'TWD' },
+      fields: () => [{ k: 'who', l: '對方', t: 'text' }, { k: 'in', l: '類型', t: 'seg', opts: [['1', '借入'], ['0', '借出']] }, { k: 'amt', l: '金額', t: 'num' },
+        { k: 'cur', l: '幣別', t: 'seg', opts: lgCurs(l?.cur) }, { k: 'a', l: '帳戶', t: 'sel', set: 'lgAcct' }, { k: 't', l: '日期', t: 'date' }, { k: 'end', l: '到期', t: 'date' },
+        { k: 'n', l: '備註', t: 'area' }, { k: 'done', l: '已結清', t: 'chk' }],
+      extra: () => (l ? `<h4 class="wl-h">剩 ${lgM(lgLeft(l), l.cur)}</h4><div class="lg-accts">${recs().map((r) => `<button type="button" class="lg-mv" data-act="lgf-rec" data-id="${esc(r.id)}"><span class="wl-at">${lgYmd(r.t)}</span><span class="lg-n">${lbl(r)}${r.n ? ' · ' + esc(r.n) : ''}</span><b>${lgM(r.amt, r.cur || l.cur)}</b></button>`).join('')}</div>
+        <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lgf-rec">${l.in ? '記還款' : '記收款'}</button></div>` : ''),
+      act(act, el, close) { if (act === 'lgf-rec') { close(); openLedLoanRec(LG.d.loanRecs.find((r) => r.id === el.dataset.id) || null, l); } },
+      save(f) {
+        const who = f.who.trim(); if (!who) return '請填對方。';
+        lgSend({ op: 'lput', list: 'loans', item: lgPure({ ...(l || {}), id: l?.id || uid('N'), who, in: f.in === '1' || undefined, amt: lgN(f.amt) || 0, cur: f.cur, a: f.a || undefined, t: lgDate(f.t), end: lgDate(f.end), n: f.n.trim(), st: f.done ? 2 : undefined }) });
+        toast(`${l ? '已更新' : '已新增'}借貸「${who}」`);
+      },
+      del: l && (() => {
+        const rs = recs(); lgSend({ op: 'ldel', list: 'loans', id: l.id }); for (const r of rs) lgSend({ op: 'ldel', list: 'loanRecs', id: r.id });
+        toast(`已刪除借貸「${l.who}」`, () => { lgSend({ op: 'lput', list: 'loans', item: lgPure(l) }); for (const r of rs) lgSend({ op: 'lput', list: 'loanRecs', item: lgPure(r) }); lgRe(); });
+      })
+    });
+  }
+  function openLedLoanRec(r, l) {
+    const back = () => openLedLoan(LG.d.loans.find((x) => x.id === l.id) || l);
+    lgForm({
+      title: r ? '編輯' : l.in ? '記還款' : '記收款', back,
+      f: { more: r ? (r.more ? '1' : '0') : (l.in ? '0' : '1'), amt: r?.amt ?? '', a: r?.a || l.a || '', d: ymd(new Date(r?.t || Date.now())), n: r?.n || '' },
+      fields: () => [{ k: 'more', l: '類型', t: 'seg', opts: l.in ? [['0', '還款'], ['1', '再借入']] : [['1', '收款'], ['0', '再借出']] },
+        { k: 'amt', l: '金額', t: 'num' }, { k: 'a', l: '帳戶', t: 'sel', set: 'lgAcct' }, { k: 'd', l: '日期', t: 'date' }, { k: 'n', l: '備註', t: 'area' }],
+      save(f) {
+        if (!(lgN(f.amt) > 0)) return '金額要大於 0。';
+        lgSend({ op: 'lput', list: 'loanRecs', item: lgPure({ ...(r || {}), id: r?.id || uid('M'), loan: l.id, more: f.more === '1' || undefined, amt: lgN(f.amt), cur: l.cur, a: f.a || undefined, t: lgT(f.d, lgHm(r?.t)), n: f.n.trim() }) });
+      },
+      del: r && (() => { lgSend({ op: 'ldel', list: 'loanRecs', id: r.id }); toast('已刪除', () => { lgSend({ op: 'lput', list: 'loanRecs', item: lgPure(r) }); }); })
+    });
+  }
+  function openLedSav(s) {
+    const recs = () => LG.d.savRecs.filter((r) => r.sav === s?.id).sort((a, b) => (b.t || 0) - (a.t || 0));
+    lgForm({
+      title: s ? '編輯存錢目標' : '新增存錢目標', back: lgBack('loan'),
+      f: { name: s?.name || '', goal: s?.goal ?? '', base: s?.base ?? '', cur: s?.cur || lgBook(LG.book)?.cur || 'TWD' },
+      fields: () => [{ k: 'name', l: '名稱', t: 'text' }, { k: 'goal', l: '目標', t: 'num' }, { k: 'base', l: '起始金額', t: 'num', ph: '0' }, { k: 'cur', l: '幣別', t: 'seg', opts: lgCurs(s?.cur) }],
+      extra: () => (s ? `<h4 class="wl-h">已存 ${lgM(lgSaved(s), s.cur)}</h4><div class="lg-accts">${recs().map((r) => `<button type="button" class="lg-mv" data-act="lgf-rec" data-id="${esc(r.id)}"><span class="wl-at">${lgYmd(r.t)}</span><span class="lg-n">${r.amt < 0 ? '取出' : '存入'}${r.n ? ' · ' + esc(r.n) : ''}</span><b class="${r.amt < 0 ? 'wl-out' : 'wl-in'}">${lgM(r.amt, s.cur, 1)}</b></button>`).join('')}</div>
+        <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lgf-rec">存入／取出</button></div>` : ''),
+      act(act, el, close) { if (act === 'lgf-rec') { close(); openLedSavRec(LG.d.savRecs.find((r) => r.id === el.dataset.id) || null, s); } },
+      save(f) {
+        const name = f.name.trim(); if (!name) return '請填名稱。';
+        lgSend({ op: 'lput', list: 'savings', item: lgPure({ ...(s || {}), id: s?.id || uid('V'), name, goal: lgN(f.goal), base: lgN(f.base), cur: f.cur, ord: s?.ord ?? Date.now() / 1000 }) });
+        toast(`${s ? '已更新' : '已新增'}存錢目標「${name}」`);
+      },
+      del: s && (() => {
+        const rs = recs(); lgSend({ op: 'ldel', list: 'savings', id: s.id }); for (const r of rs) lgSend({ op: 'ldel', list: 'savRecs', id: r.id });
+        toast(`已刪除存錢目標「${s.name}」`, () => { lgSend({ op: 'lput', list: 'savings', item: lgPure(s) }); for (const r of rs) lgSend({ op: 'lput', list: 'savRecs', item: lgPure(r) }); lgRe(); });
+      })
+    });
+  }
+  function openLedSavRec(r, s) {
+    const back = () => openLedSav(LG.d.savings.find((x) => x.id === s.id) || s);
+    lgForm({
+      title: r ? '編輯' : '存入／取出', back,
+      f: { k: r && r.amt < 0 ? 'out' : 'in', amt: r ? Math.abs(r.amt || 0) : '', d: ymd(new Date(r?.t || Date.now())), n: r?.n || '' },
+      fields: () => [{ k: 'k', l: '類型', t: 'seg', opts: [['in', '存入'], ['out', '取出']] }, { k: 'amt', l: '金額', t: 'num' }, { k: 'd', l: '日期', t: 'date' }, { k: 'n', l: '備註', t: 'area' }],
+      save(f) {
+        const amt = lgN(f.amt); if (!(amt > 0)) return '金額要大於 0。';
+        lgSend({ op: 'lput', list: 'savRecs', item: lgPure({ ...(r || {}), id: r?.id || uid('W'), sav: s.id, amt: f.k === 'out' ? -amt : amt, t: lgT(f.d, lgHm(r?.t)), n: f.n.trim() }) });
+      },
+      del: r && (() => { lgSend({ op: 'ldel', list: 'savRecs', id: r.id }); toast('已刪除', () => { lgSend({ op: 'lput', list: 'savRecs', item: lgPure(r) }); }); })
+    });
+  }
+  function openLedBooks() {
+    lgForm({
+      title: '帳本', back: lgBack('list'), f: {}, fields: () => [],
+      extra: () => `<div class="lg-accts">${lgBooks().map((b) => `<button type="button" class="lg-acct" data-act="lgf-book" data-id="${esc(b.id)}"><span>${esc(b.name)}<small>${esc(b.cur || 'TWD')} · ${LG.d.recs.filter((r) => r.b === b.id).length} 筆</small></span></button>`).join('')}</div>
+        <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lgf-book">新增帳本</button></div>`,
+      act(act, el, close) { if (act === 'lgf-book') { close(); openLedBook(lgBook(el.dataset.id) || null); } }
+    });
+  }
+  function openLedBook(b) {
+    const n = b ? LG.d.recs.filter((r) => r.b === b.id).length : 0;
+    lgForm({
+      title: b ? '編輯帳本' : '新增帳本', back: openLedBooks,
+      f: { name: b?.name || '', cur: b?.cur || 'TWD' },
+      fields: () => [{ k: 'name', l: '名稱', t: 'text' }, { k: 'cur', l: '幣別', t: 'seg', opts: lgCurs(b?.cur) }],
+      save(f) {
+        const name = f.name.trim(); if (!name) return '請填名稱。';
+        const item = lgPure({ ...(b || {}), id: b?.id || uid('B'), name, cur: f.cur, ord: b?.ord ?? Date.now() / 1000 });
+        lgSend({ op: 'lput', list: 'books', item });
+        if (!b) { for (const [c, inc] of [['餐飲'], ['交通'], ['購物'], ['居家'], ['其他'], ['收入', 1]]) lgSend({ op: 'lput', list: 'cats', item: lgPure({ id: uid('C'), book: item.id, name: c, inc: inc || undefined, subs: [] }) }); LG.book = item.id; }
+      },
+      del: b && (() => {
+        if (n) return `還有 ${n} 筆紀錄，先刪掉或移到別的帳本才能刪。`;
+        const cs = LG.d.cats.filter((c) => c.book === b.id);
+        lgSend({ op: 'ldel', list: 'books', id: b.id }); for (const c of cs) lgSend({ op: 'ldel', list: 'cats', id: c.id });
+        if (LG.book === b.id) LG.book = lgBooks()[0]?.id || '';
+        toast(`已刪除帳本「${b.name}」`, () => { lgSend({ op: 'lput', list: 'books', item: lgPure(b) }); for (const c of cs) lgSend({ op: 'lput', list: 'cats', item: lgPure(c) }); });
+      })
+    });
+  }
+  function openLedCats() {
+    const bk = lgBook(LG.book);
+    const rows = (inc) => lgCats(LG.book, inc ? 'i' : 'e').map((c) => `<button type="button" class="lg-acct" data-act="lgf-cat" data-id="${esc(c.id || '')}" data-name="${esc(c.name)}" data-inc="${inc ? 1 : 0}"><span>${esc(c.name)}<small>${esc((c.subs || []).join('、'))}</small></span></button>`).join('');
+    lgForm({
+      title: `${bk?.name || ''} 分類`, back: lgBack('list'), f: {}, fields: () => [],
+      extra: () => `<h4 class="wl-h">支出</h4><div class="lg-accts">${rows(0)}</div><h4 class="wl-h">收入</h4><div class="lg-accts">${rows(1)}</div>
+        <div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lgf-cat">新增分類</button></div>`,
+      act(act, el, close) {
+        if (act !== 'lgf-cat') return;
+        close(); const c = el.dataset.name ? LG.d.cats.find((x) => x.id === el.dataset.id) || { name: el.dataset.name, inc: el.dataset.inc === '1', subs: [] } : null;
+        openLedCat(c);
+      }
+    });
+  }
+  function openLedCat(c) {
+    lgForm({
+      title: c?.id ? '編輯分類' : '新增分類', back: openLedCats,
+      f: { name: c?.name || '', inc: c?.inc ? '1' : '0', subs: (c?.subs || []).join('\n') },
+      fields: () => [{ k: 'name', l: '名稱', t: 'text' }, { k: 'inc', l: '收支', t: 'seg', opts: [['0', '支出'], ['1', '收入']] }, { k: 'subs', l: '子分類', t: 'area', rows: 4, ph: '一行一個' }],
+      save(f) {
+        const name = f.name.trim(); if (!name) return '請填名稱。';
+        if (LG.d.cats.some((x) => x.book === LG.book && x.name === name && x.id !== c?.id)) return `已經有「${name}」了。`;
+        const subs = [...new Set(f.subs.split(/[\n,，、]/).map((x) => x.trim()).filter(Boolean))];
+        lgSend({ op: 'lput', list: 'cats', item: lgPure({ ...(c?.id ? c : {}), id: c?.id || uid('C'), book: LG.book, name, inc: f.inc === '1' || undefined, subs, ord: c?.ord ?? Date.now() / 1000 }) });
+        if (c?.name && c.name !== name) lgSend({ op: 'cat_rename', book: LG.book, from: c.name, to: name });   // 紀錄、固定支出、預算跟著改名
+      },
+      del: c?.id && (() => { lgSend({ op: 'ldel', list: 'cats', id: c.id }); toast(`已刪除分類「${c.name}」，紀錄上的分類名稱還在`, () => { lgSend({ op: 'lput', list: 'cats', item: lgPure(c) }); }); })
+    });
+  }
+  /* 固定支出（重複記帳規則）：改內容只影響之後自動記的，已經記下的不動；刪掉之後匯入也不會再長回來 */
+  function openLedRule(rule) {
+    const now = new Date();
+    const f = LG.f = rule ? { k: rule.k === 'i' ? 'i' : 'e', b: rule.b || LG.book, c: rule.c || '', s: rule.s?.trim() || '', a: rule.a || '', amt: rule.amt ?? '', day: rule.day || 1, n: rule.n || '' }
+      : { k: 'e', b: LG.book, c: '', s: '', a: lgStore('kos.lgacct') || '', amt: '', day: now.getDate(), n: '' };
+    if (!lgAcct(f.a)) f.a = '';
+    let err = '';
+    const fix = () => { const cs = lgCats(f.b, f.k); if (!cs.some((c) => c.name === f.c)) { f.c = cs[0]?.name || ''; f.s = ''; } };
+    const grab = () => { const fm = box.querySelector('form'); if (fm) { f.amt = fm.amt.value; f.day = fm.day.value; f.n = fm.n.value; } };
+    const back = () => { ctl.close(); LG.view = 'fix'; openWallet('led'); };
+    const subs = () => lgCats(f.b, f.k).find((c) => c.name === f.c)?.subs || [];
+    const render = () => {
+      fix();
+      box.innerHTML = `
+        <div class="rt-head">LEDGER</div>
+        <h3 class="rt-title">${rule ? '編輯固定支出' : '新增固定支出'}</h3>
+        <form class="lg-form" data-form="lg-rule">
+          <div class="seg lg-kind" role="group" aria-label="收支">${LG_K.slice(0, 2).map(([k, l]) => `<button type="button" data-act="lg-k" data-v="${k}" class="${f.k === k ? 'on' : ''}" aria-pressed="${f.k === k}">${l}</button>`).join('')}</div>
+          <label class="lg-f"><span>金額</span><input class="in" name="amt" type="number" inputmode="decimal" min="0" step="0.01" value="${esc(f.amt)}" aria-label="金額"></label>
+          <label class="lg-f"><span>每月</span><span class="lg-day1"><input class="in" name="day" type="number" inputmode="numeric" min="1" max="31" step="1" value="${esc(f.day)}" aria-label="每月幾號"><i>日</i></span></label>
+          <div class="lg-f"><span>帳本</span>${selBtn('lgBook', f.b, 'data-lg="b" aria-label="帳本"')}</div>
+          <div class="lg-f"><span>分類</span>${selBtn('lgCat', f.c, 'data-lg="c" aria-label="分類"')}</div>
+          <div class="lg-f"><span>子分類</span>${selBtn('lgSub', subs().includes(f.s) ? f.s : '', 'data-lg="s" aria-label="子分類"')}</div>
+          <div class="lg-f"><span>帳戶</span>${selBtn('lgAcct', f.a, 'data-lg="a" aria-label="帳戶"')}</div>
+          <label class="lg-f"><span>名稱</span><textarea class="in auto" name="n" rows="1" placeholder="${esc(f.s || f.c || '')}" aria-label="名稱">${esc(f.n)}</textarea></label>
+          ${err ? `<p class="wl-err" role="alert">${esc(err)}</p>` : ''}
+          <div class="rt-foot">${rule ? '<button type="button" class="btn btn-ghost danger" data-act="lg-rdel">刪除</button>' : ''}<span class="sp"></span><button type="button" class="btn btn-ghost" data-act="close">取消</button><button class="btn" data-novoice>儲存</button></div>
+        </form>`;
+    };
+    const ctl = openModal('wl', {
+      dismiss: () => true, render, onClose: (r) => { if (r === 'cancel') { LG.view = 'fix'; setTimeout(() => openWallet('led'), 0); } },
+      click(e) {
+        const el = e.target.closest('[data-act]'); if (!el) return;
+        const act = el.dataset.act;
+        if (act === 'close') back();
+        else if (act === 'lg-k') { grab(); f.k = el.dataset.v; render(); }
+        else if (act === 'lg-rdel') {
+          const old = LG.d.rules.find((x) => x.id === rule.id); lgSend({ op: 'rule_del', id: rule.id }); sfx.uncheck(); back();
+          if (old) toast(`已刪除固定支出「${lgRName(old)}」`, () => { lgSend({ op: 'rule_put', item: old }); if (modalCtl) modalCtl.rerender(); });
+        }
+      },
+      change(e) {
+        const el = e.target.closest('[data-lg]'); if (!el) return;
+        grab(); f[el.dataset.lg] = el.value;
+        if (el.dataset.lg === 'c' || el.dataset.lg === 'b') f.s = '';
+        render();
+      },
+      submit(e) {
+        e.preventDefault(); grab();
+        const amt = Math.round(+f.amt * 100) / 100, day = Math.round(+f.day), bk = lgBook(f.b);
+        err = !(amt > 0) ? '金額要大於 0。' : !(day >= 1 && day <= 31) ? '每月幾號要是 1 到 31。' : !bk ? '請選帳本。' : '';
+        if (err) { sfx.deny(); render(); return; }
+        const ym = ymd(now).slice(0, 7), prev = ymd(new Date(now.getFullYear(), now.getMonth() - 1, 1)).slice(0, 7);
+        const item = { id: rule?.id || uid('R'), b: f.b, k: f.k, c: f.c, s: subs().includes(f.s) ? f.s : '', a: f.a, cur: bk.cur || 'TWD', amt, day, n: f.n.trim(), on: rule ? (rule.on ? 1 : 0) : 1 };
+        if (!rule) { item.hm = '09:00'; item.last = day <= now.getDate() ? ym : prev; }   // 新的：今天以前的日子這個月不補，之後的日子這個月到了就記
+        lgSend({ op: 'rule_put', item }); sfx.check(); back();
+        toast(`${rule ? '已更新' : '已新增'}固定支出「${lgRName(item)}」`);
+      }
+    });
+  }
+  function openLedBudget() {
+    const bk = lgBook(LG.book), cur = bk?.cur || 'TWD', b = LG.d.budgets[LG.book] || {};
+    let per = b.per === 'q' ? 'q' : 'm';
+    const cats = lgCats(LG.book, 'e');
+    const ctl = openModal('wl', {
+      dismiss: () => true, render() {
+        box.innerHTML = `
+          <div class="rt-head">BUDGET</div>
+          <h3 class="rt-title">${esc(bk?.name || '')} 預算</h3>
+          <form data-form="lg-bud"><div class="seg lg-per" role="group" aria-label="預算週期">${[['m', '每月'], ['q', '每季']].map(([k, l]) => `<button type="button" data-act="lg-per" data-v="${k}" class="${per === k ? 'on' : ''}" aria-pressed="${per === k}">${l}</button>`).join('')}</div><div class="wl-rates">
+            <label class="wl-rate"><span>總預算</span><input class="in" type="number" inputmode="numeric" min="0" step="1" name="total" value="${b.total || ''}" placeholder="不設"></label>
+            ${cats.map((c) => `<label class="wl-rate"><span>${esc(c.name)}</span><input class="in" type="number" inputmode="numeric" min="0" step="1" data-cat="${esc(c.name)}" value="${b.cats?.[c.name] || ''}" placeholder="不設"></label>`).join('')}
+          </div>
+          <div class="rt-foot"><span class="sp"></span><button type="button" class="btn btn-ghost" data-act="close">取消</button><button class="btn" data-novoice>儲存</button></div></form>`;
+      },
+      onClose: (r) => { if (r === 'cancel') setTimeout(() => openWallet('led'), 0); },
+      click(e) {
+        if (e.target.closest('[data-act="close"]')) { ctl.close(); openWallet('led'); return; }
+        const p = e.target.closest('[data-act="lg-per"]');
+        if (p) { per = p.dataset.v; for (const x of box.querySelectorAll('[data-act="lg-per"]')) { x.classList.toggle('on', x === p); x.setAttribute('aria-pressed', x === p); } }
+      },
+      submit(e) {
+        e.preventDefault();
+        const fm = e.target, cs = {};
+        for (const i of fm.querySelectorAll('[data-cat]')) { const v = Math.round(+i.value || 0); if (v > 0) cs[i.dataset.cat] = v; }
+        lgSend({ op: 'budget', book: LG.book, total: Math.max(0, Math.round(+fm.total.value || 0)), cats: cs, per });
+        sfx.check(); ctl.close(); openWallet('led'); toast(`已存 ${lgM(Math.round(+fm.total.value || 0), cur)} 預算`);
+      }
+    });
+  }
+  if (lgQ().length) lgFlush();
 
   /* ══════════ 商店：自己想買的東西，錢夠了自己按購買 ══════════
      shop [{ id, name, price, qty, img, px, link, note, at, del }]　qty＝上架總數（null＝不限）；剩幾個＝qty－已買的數量（算出來的，兩台同時買也不會亂）
@@ -2644,16 +3320,10 @@
       state.tasks.push(newTask({ p: t.p, type: t.type, name: t.name, note: t.note || '', cat: t.cat || '', pri: t.pri || 0, sched: d, subs: (t.subs || []).map((s, i) => ({ id: uid('s') + i, name: s.name, done: false })) }));
       commit(); toast(`已複製到 ${mmdd(d)}`);
     };
-    /* 補登專注：忘了按計時的，事後補一筆（帶 add: 1，只有補登的可以刪） */
-    let fo = null;   // { d: 日期, s: 'HH:MM' 開始, e: 'HH:MM' 結束 }；結束比開始早＝跨過午夜
-    const hm2m = (v) => /^\d\d:\d\d/.test(v || '') ? +v.slice(0, 2) * 60 + +v.slice(3, 5) : null;
-    const m2hm = (n) => `${pad(Math.floor(n / 60))}:${pad(n % 60)}`;
-    const foMin = () => { const a = hm2m(fo.s), b = hm2m(fo.e); return a == null || b == null ? 0 : (b - a + 1440) % 1440; };
-    const foDur = (n) => n >= 60 ? `${Math.floor(n / 60)} 時${n % 60 ? ` ${n % 60} 分` : ''}` : `${n} 分`;
-    const foBad = () => { const n = foMin(); return !n ? '開始和結束一樣' : n <= 600 ? '' : hm2m(fo.e) < hm2m(fo.s) ? '結束比開始早' : '超過 10 小時'; };
-    const foSum = () => { const n = foMin(), bad = foBad(); return bad ? `<b class="tk-fo-n bad">${bad}</b>` : `<b class="tk-fo-n">${foDur(n)}</b>${hm2m(fo.e) < hm2m(fo.s) ? '<i>跨午夜</i>' : ''}`; };
+    /* 補登專注：忘了按計時的，事後補一筆（帶 add: 1，只有補登的可以刪）。點列表的一筆＝改那一筆的時段（fo.id，12/09） */
+    let fo = null;   // { id?: 改哪一筆, d: 日期, s: 'HH:MM' 開始, e: 'HH:MM' 結束 }；結束比開始早＝跨過午夜
     const foList = () => state.focus.filter((f) => f.tid === t.id).sort((a, b) => b.at - a.at);
-    const foRows = () => { const l = foList(); return l.length ? `<div class="tk-fl">${l.map((f) => `<div class="tk-fr"><span>${mmdd(ymd(new Date(f.at)))} ${lfHM(f.at)}–${lfHM(f.end)}${f.add ? '<i>補登</i>' : ''}</span><b>${f.min} 分</b>${f.add ? `<button class="x" data-act="fo-del" data-id="${f.id}" aria-label="刪除這筆補登">X</button>` : ''}</div>`).join('')}</div>` : ''; };
+    const foRows = () => { const l = foList(); return l.length ? `<div class="tk-fl">${l.map((f) => `<div class="tk-fr ${fo?.id === f.id ? 'on' : ''}"><button class="tk-fr-e" data-act="fo-ed" data-id="${f.id}" aria-expanded="${fo?.id === f.id}" aria-label="修改這段專注的時間"><span>${mmdd(ymd(new Date(f.at)))} ${lfHM(f.at)}–${lfHM(f.end)}${f.add ? '<i>補登</i>' : ''}</span><b>${f.min} 分</b></button>${f.add ? `<button class="x" data-act="fo-del" data-id="${f.id}" aria-label="刪除這筆補登">X</button>` : ''}</div>`).join('')}</div>` : ''; };
     function render() {
       const done = t.status === '完成', drop = t.status === '已放棄';
       box.innerHTML = `
@@ -2671,11 +3341,8 @@
             <textarea class="in bare grow auto" data-sf="${s.id}" rows="1" aria-label="子任務名稱">${esc(s.name)}</textarea><button class="x" data-act="sub-del" data-sid="${s.id}" aria-label="刪除子任務">X</button></div>`).join('')}
           <form class="qadd" data-form="add-sub"><textarea class="in grow auto" name="name" rows="1" data-enter="submit" enterkeyhint="send" placeholder="＋ 子任務" autocomplete="off" aria-label="新子任務"></textarea><button class="btn btn-sm">新增</button></form></div>
         <div class="tk-acts">
-          <div class="tk-a"><span>專注</span><button class="h-act" data-act="fo" data-m="pomo">▶ 番茄鐘</button><button class="h-act" data-act="fo" data-m="up">▶ 正計時</button><button class="h-act ${fo ? 'on' : ''}" data-act="fo-add" aria-expanded="${!!fo}">＋ 補登</button></div>
-          ${fo ? `<form class="tk-fo" data-form="fo-add">
-            ${dateBtn(fo.d, 'data-f="fo-d" aria-label="補登日期"')}
-            <div class="tk-fo-t"><input class="in" type="time" name="s" value="${esc(fo.s)}" required aria-label="開始時間"><span aria-hidden="true">→</span><input class="in" type="time" name="e" value="${esc(fo.e)}" required aria-label="結束時間"></div>
-            <div class="tk-fo-f"><span class="tk-fo-sum" aria-live="polite">${foSum()}</span><button class="btn btn-sm">補登</button></div></form>` : ''}
+          <div class="tk-a"><span>專注</span><button class="h-act" data-act="fo" data-m="pomo">▶ 番茄鐘</button><button class="h-act" data-act="fo" data-m="up">▶ 正計時</button><button class="h-act ${fo && !fo.id ? 'on' : ''}" data-act="fo-add" aria-expanded="${!!fo && !fo.id}">＋ 補登</button></div>
+          ${fo ? foForm(fo) : ''}
           ${foRows()}
           <div class="tk-a"><span>移動到</span><button class="h-act" data-act="mv" data-to="0">今天</button><button class="h-act" data-act="mv" data-to="1">明天</button><button class="h-act" data-act="mv" data-to="none">無日期</button></div>
           <div class="tk-a"><span>複製到</span><button class="h-act" data-act="cp" data-to="0">今天</button><button class="h-act" data-act="cp" data-to="1">明天</button>${dateBtn('', 'data-f="copyto" aria-label="複製到其他日期"', { sm: true })}</div>
@@ -2686,13 +3353,13 @@
       top: true, render, dismiss: () => true,
       input(e) {
         const el = e.target; if (!isTxt(el)) return;
-        if (fo && (el.name === 's' || el.name === 'e')) { fo[el.name] = el.value; const o = box.querySelector('.tk-fo-sum'); if (o) o.innerHTML = foSum(); return; }
+        if (fo && (el.name === 's' || el.name === 'e')) { fo[el.name] = el.value; const o = box.querySelector('.tk-fo-sum'); if (o) o.innerHTML = foSum(fo); return; }
         if (el.dataset.f) { t[el.dataset.f] = el.value; commit(); }
         else if (el.dataset.sf) { const s = (t.subs || []).find((q) => q.id === el.dataset.sf); if (s) { s.name = el.value; commit(); } }
       },
       change(e) {
         const el = e.target, f = el.dataset.f;
-        if (fo && (el.name === 's' || el.name === 'e')) { fo[el.name] = el.value; const o = box.querySelector('.tk-fo-sum'); if (o) o.innerHTML = foSum(); return; }   // 有些瀏覽器的時間欄只發 change
+        if (fo && (el.name === 's' || el.name === 'e')) { fo[el.name] = el.value; const o = box.querySelector('.tk-fo-sum'); if (o) o.innerHTML = foSum(fo); return; }   // 有些瀏覽器的時間欄只發 change
         if (isTxt(el) || !f) return;
         if (f === 'copyto') { if (el.value) copyTo(el.value); return render(); }
         if (f === 'fo-d') { if (el.value) fo.d = el.value; return render(); }
@@ -2702,15 +3369,10 @@
       submit(e) {
         e.preventDefault();
         if (e.target.dataset.form === 'fo-add') {
-          const fd = new FormData(e.target); fo.s = String(fd.get('s') || ''); fo.e = String(fd.get('e') || '');
-          const min = foMin();
-          if (hm2m(fo.s) == null || hm2m(fo.e) == null) { sfx.deny(); return toast('選開始和結束時間'); }
-          if (foBad()) { sfx.deny(); return toast(foBad()); }
-          const [y, m, d] = fo.d.split('-').map(Number), s0 = hm2m(fo.s);
-          const at = new Date(y, m - 1, d, Math.floor(s0 / 60), s0 % 60).getTime(), end = at + min * 60000;
-          if (end > Date.now()) { sfx.deny(); return toast('結束時間還沒到，不能補登'); }
-          state.focus.push({ id: uid('f'), at, end, min, note: t.name || '', tid: t.id, hid: '', pid: '', pct: state.wallet.rates.focus || 0, add: 1 });
-          fo = null; commit(); render(); toast(`已補登 ${min} 分`);
+          const sp = foSpan(fo, e.target); if (!sp) return;
+          if (fo.id) { if (!foSet(fo.id, sp)) return; }
+          else { state.focus.push({ id: uid('f'), ...sp, note: t.name || '', tid: t.id, hid: '', pid: '', pct: state.wallet.rates.focus || 0, add: 1 }); commit(); toast(`已補登 ${sp.min} 分`); }
+          fo = null; render();
           return;
         }
         const name = String(new FormData(e.target).get('name') || '').trim(); if (!name) return;
@@ -2730,12 +3392,13 @@
         else if (a === 'sub-del') { t.subs = t.subs.filter((q) => q.id !== el.dataset.sid); commit(); render(); }
         else if (a === 'fo-add') {
           const n = new Date(), e0 = Math.floor((n.getHours() * 60 + n.getMinutes()) / 5) * 5;   // 預設：剛剛那 30 分鐘（取到 5 分）
-          fo = fo ? null : { d: t.sched && t.sched <= ymd(n) ? t.sched : ymd(n), s: m2hm(Math.max(0, e0 - 30)), e: m2hm(e0) };
+          fo = fo && !fo.id ? null : { d: t.sched && t.sched <= ymd(n) ? t.sched : ymd(n), s: m2hm(Math.max(0, e0 - 30)), e: m2hm(e0) };
           render();
         }
+        else if (a === 'fo-ed') { const f = state.focus.find((q) => q.id === el.dataset.id); fo = !f || fo?.id === f.id ? null : foOf(f); render(); }
         else if (a === 'fo-del') {
           const i = state.focus.findIndex((f) => f.id === el.dataset.id && f.add); if (i < 0) return;
-          const [gone] = state.focus.splice(i, 1); commit(); render();
+          const [gone] = state.focus.splice(i, 1); if (fo?.id === gone.id) fo = null; commit(); render();
           toast(`已刪除補登的 ${gone.min} 分`, () => { state.focus.push(gone); commit(); if (modalCtl === ctl) render(); });
         }
         else if (a === 'fo') {
@@ -2781,6 +3444,68 @@
     if (!Object.keys(rec).length) delete state.daylog[dayKey];
     commit();
   });
+
+  /* 專注時段的表單（任務視窗的補登／修改、印記的修改共用，12/09）。fo＝{ id?, d, s, e }，結束比開始早＝跨過午夜 */
+  const hm2m = (v) => /^\d\d:\d\d/.test(v || '') ? +v.slice(0, 2) * 60 + +v.slice(3, 5) : null;
+  const m2hm = (n) => `${pad(Math.floor(n / 60))}:${pad(n % 60)}`;
+  const foMin = (fo) => { const a = hm2m(fo.s), b = hm2m(fo.e); return a == null || b == null ? 0 : (b - a + 1440) % 1440; };
+  const foDur = (n) => n >= 60 ? `${Math.floor(n / 60)} 時${n % 60 ? ` ${n % 60} 分` : ''}` : `${n} 分`;
+  const foBad = (fo) => { const n = foMin(fo); return !n ? '開始和結束一樣' : n <= 600 ? '' : hm2m(fo.e) < hm2m(fo.s) ? '結束比開始早' : '超過 10 小時'; };
+  const foSum = (fo) => { const n = foMin(fo), bad = foBad(fo); return bad ? `<b class="tk-fo-n bad">${bad}</b>` : `<b class="tk-fo-n">${foDur(n)}</b>${hm2m(fo.e) < hm2m(fo.s) ? '<i>跨午夜</i>' : ''}`; };
+  const foOf = (f) => ({ id: f.id, d: ymd(new Date(f.at)), s: lfHM(f.at), e: lfHM(f.end) });
+  const foForm = (fo) => `<form class="tk-fo" data-form="fo-add">
+            ${dateBtn(fo.d, 'data-f="fo-d" aria-label="日期"')}
+            <div class="tk-fo-t"><input class="in" type="time" name="s" value="${esc(fo.s)}" required aria-label="開始時間"><span aria-hidden="true">→</span><input class="in" type="time" name="e" value="${esc(fo.e)}" required aria-label="結束時間"></div>
+            <div class="tk-fo-f"><span class="tk-fo-sum" aria-live="polite">${foSum(fo)}</span><button class="btn btn-sm">${fo.id ? '儲存' : '補登'}</button></div></form>`;
+  function foSpan(fo, form) {                      // 表單 → { at, end, min }；不行就提示、回 null
+    const fd = new FormData(form); fo.s = String(fd.get('s') || ''); fo.e = String(fd.get('e') || '');
+    if (hm2m(fo.s) == null || hm2m(fo.e) == null) { sfx.deny(); toast('選開始和結束時間'); return null; }
+    if (foBad(fo)) { sfx.deny(); toast(foBad(fo)); return null; }
+    const min = foMin(fo), [y, m, d] = fo.d.split('-').map(Number), s0 = hm2m(fo.s);
+    const at = new Date(y, m - 1, d, Math.floor(s0 / 60), s0 % 60).getTime(), end = at + min * 60000;
+    if (end > Date.now()) { sfx.deny(); toast('結束時間還沒到'); return null; }
+    return { at, end, min };
+  }
+  /* 改一段專注的時段：錢照新的分鐘數重算（settle 會把多的補、少的收回）；有復原 */
+  function foSet(id, sp) {
+    const f = state.focus.find((q) => q.id === id); if (!f) return false;
+    const old = { at: f.at, end: f.end, min: f.min };
+    if (old.at === sp.at && old.end === sp.end) return true;
+    Object.assign(f, sp); sfx.check(); commit();
+    toast(`已改成 ${lfHM(sp.at)}–${lfHM(sp.end)}（${sp.min} 分）`, () => { const g = state.focus.find((q) => q.id === id); if (g) { Object.assign(g, old); commit(); if (modalCtl?.rerender) modalCtl.rerender(); } });
+    return true;
+  }
+  function openFoEdit(id) {
+    const f = state.focus.find((q) => q.id === id); if (!f) return;
+    const fo = foOf(f);
+    const render = () => {
+      box.innerHTML = `
+        <div class="m-head"><span class="rt-head">FOCUS</span><button class="x" data-act="close" aria-label="關閉">X</button></div>
+        <h3 class="rt-title">${esc(f.note || '專注')}</h3>
+        ${foForm(fo)}
+        ${f.add ? '<div class="rt-foot"><button class="btn btn-ghost danger" data-act="del">刪除</button></div>' : ''}`;
+    };
+    const sync = (el) => { fo[el.name] = el.value; const o = box.querySelector('.tk-fo-sum'); if (o) o.innerHTML = foSum(fo); };
+    const ctl = openModal('fo-ed', {
+      top: true, render, dismiss: () => true,
+      input(e) { if (e.target.name === 's' || e.target.name === 'e') sync(e.target); },
+      change(e) {
+        const el = e.target;
+        if (el.name === 's' || el.name === 'e') return sync(el);
+        if (el.dataset.f === 'fo-d' && el.value) { fo.d = el.value; render(); }
+      },
+      submit(e) { e.preventDefault(); const sp = foSpan(fo, e.target); if (sp && foSet(id, sp)) ctl.close(); },
+      click(e) {
+        const a = e.target.closest('[data-act]')?.dataset.act;
+        if (a === 'close') ctl.close();
+        else if (a === 'del') {
+          const i = state.focus.findIndex((q) => q.id === id && q.add); if (i < 0) return;
+          const [gone] = state.focus.splice(i, 1); commit(); ctl.close();
+          toast(`已刪除補登的 ${gone.min} 分`, () => { state.focus.push(gone); commit(); });
+        }
+      }
+    });
+  }
 
   /* 07 專注：番茄鐘（25 分自動結束）／正計時。計時狀態存在這台裝置（重新整理、關掉再開都接著跑），結束才寫進資料 */
   const FO_MIN = 25;
@@ -2868,7 +3593,7 @@
       return `<div class="lf-mk">${ui.mkView === 'day' ? '' : `<div class="lf-mk-d">${lfLabel(k)}</div>`}
         ${r.tasks.length ? `<h4>完成了 ${r.tasks.length} 個任務</h4><ul>${r.tasks.map((t) => `<li><i class="lf-ok"></i>${tag(proj(t.p))}<span>${esc(t.name)}</span></li>`).join('')}</ul>` : ''}
         ${r.habits.length ? `<h4>堅持了 ${r.habits.length} 個習慣</h4><ul>${r.habits.map((n) => `<li><i class="lf-ok y"></i><span>${esc(n)}</span></li>`).join('')}</ul>` : ''}
-        ${r.focus.length ? `<h4>專注 ${r.focus.length} 次，共 ${fm} 分</h4>${r.focus.map((f) => `<div class="lf-mk-fo p${task(f.tid)?.pri || 0}"><b>${lfHM(f.at)}</b><span>${esc(f.note || '專注')}</span><em>${lfHM(f.at)} – ${lfHM(f.end)}（${f.min} 分）</em></div>`).join('')}` : ''}
+        ${r.focus.length ? `<h4>專注 ${r.focus.length} 次，共 ${fm} 分</h4>${r.focus.sort((a, b) => a.at - b.at).map((f) => `<button class="lf-mk-fo p${task(f.tid)?.pri || 0}" data-act="mk-fo" data-id="${f.id}" aria-label="修改這段專注的時間：${esc(f.note || '專注')}"><b>${lfHM(f.at)}</b><span>${esc(f.note || '專注')}</span><em>${lfHM(f.at)} – ${lfHM(f.end)}（${f.min} 分）</em></button>`).join('')}` : ''}
         ${G.note ? `<blockquote>${esc(G.note)}</blockquote>` : ''}
         ${chips ? `<div class="lf-mk-chips">${chips}</div>` : ''}</div>`;
     };
@@ -2921,6 +3646,7 @@
       toast(`已刪除習慣「${gone.name}」`, () => { state.habits.splice(i, 0, gone); commit(); });
     }
     else if (a === 'mk-view') { ui.mkView = el.dataset.v; renderMarks(); }
+    else if (a === 'mk-fo') { if (!busy && !modalCtl) openFoEdit(el.dataset.id); }
     else if (a === 'mk-go') {
       const n = +el.dataset.n, x = new Date(ui.mkDate + 'T00:00:00');
       ui.mkDate = ui.mkView === 'month' ? ymd(new Date(x.getFullYear(), x.getMonth() + n, 1)) : lfAdd(ui.mkDate, n * (ui.mkView === 'week' ? 7 : 1));
@@ -3150,12 +3876,21 @@
   if (seeded) save();                      // 第一次啟動：把初始資料寫成 data.json
   if (bootOff) { setNet(false); setNet(false); dirty = true; saveTimer = setTimeout(push, 5000); }   // 打開時連不到主機：一直重試，連上就送
   else if (bootPush) { save(); toast('上次沒存到主機的修改已補送'); }
-  else if (owed() || !state.wallet.lateV) save();
+  else if (owed() || !state.wallet.lateV || autoEnded) save();
   renderOff(); updateHud();
   if (day.phase === 'on') enterDash(false); else { show('off'); $('#logo-in')?.focus(); }
   /* 只有一個每秒的計時器：時鐘每秒、問主機版本號每 5 秒。分頁在背景時全部停掉 */
   let ticks = 0;
-  setInterval(() => { if (document.hidden) return; updateHud(); if (++ticks % 5 === 0) checkRemote(); }, 1000);
+  function autoEnd() {
+    if (busy || day.phase !== 'on' || Date.now() < dayCut(dayKey)) return;
+    if (modalCtl) modalCtl.close('cancel');
+    closePop(true);
+    const k = dayKey;
+    normalize(); save();                           // normalize 會把它標成結束、換到真正的今天
+    renderOff(); updateHud(); show('off'); screen.classList.remove('is-dark');
+    toast(`${mmdd(k)} 沒有結束今日，凌晨 ${DAY_CUT} 點自動結束了`, null, 8000);
+  }
+  setInterval(() => { autoEnd(); if (document.hidden) return; updateHud(); if (++ticks % 5 === 0) checkRemote(); }, 1000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { updateHud(); checkRemote(); } });
   window.addEventListener('focus', checkRemote);
 })();
