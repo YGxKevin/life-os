@@ -1557,8 +1557,8 @@ class Handler(SimpleHTTPRequestHandler):
                     led = read_ledger()
                 except ValueError:
                     return self._json(500, {"error": "ledger.json 格式壞了，請從 backups/ 還原"})
-                if not led:
-                    return self._json(404, {"error": "還沒有匯入帳本"})
+                if not led:                            # 沒匯入過：從空帳本開始記
+                    led = dict({k: [] for k in LED_LISTS}, rules=[], budgets={}, rev=0)
                 write_ledger(ledger_ops(led, ops))
             return self._json(200, {"ok": True, "rev": led["rev"]})
         return self._json(404, {"error": "not found"})

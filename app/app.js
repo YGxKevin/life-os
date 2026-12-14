@@ -1608,7 +1608,7 @@
       return LG.err ? `<p class="wl-err" role="alert">${esc(LG.err)}</p><div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-retry">重試</button></div>` : empty('LOADING', '讀取帳本中…');
     }
     if (Date.now() - LG.at > 60000 && !LG.loading) loadLed(true).then(again);    // 別台改過：背景重抓一次
-    if (!LG.d.recs.length) return `${empty('NO LEDGER', '還沒有匯入帳本')}<div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-import">匯入記帳本</button><input type="file" id="lg-file" accept=".xlsx" hidden></div>`;
+    if (!LG.d.books.length) return `${empty('NO LEDGER', '還沒有帳本')}<div class="lg-foot"><button type="button" class="btn btn-sm" data-act="lg-start">開始記帳</button><button type="button" class="btn btn-ghost btn-sm" data-act="lg-import">匯入記帳本</button><input type="file" id="lg-file" accept=".xlsx" hidden></div>`;
     const [y, m] = lgYm().split('-'), V = [['list', '明細'], ['acct', '帳戶'], ['fix', '固定'], ['loan', '借貸']];
     const body = LG.view === 'acct' ? lgAcctTab() : LG.view === 'fix' ? lgFixTab() : LG.view === 'loan' ? lgLoanTab() : lgListTab();
     return `
@@ -1639,6 +1639,7 @@
     else if (act === 'lg-sav' || act === 'lg-vnew') { ctl.close(); openLedSav(LG.d.savings.find((y) => y.id === el.dataset.id) || null); }
     else if (act === 'lg-cats') { ctl.close(); openLedCats(); }
     else if (act === 'lg-books') { ctl.close(); openLedBooks(); }
+    else if (act === 'lg-start') { lgStart(); sfx.check(); render(); }
     else if (act === 'lg-redit') { const r = LG.d.rules.find((x) => x.id === el.dataset.id); if (r) { ctl.close(); openLedRule(r); } }
     else if (act === 'lg-sdel') {
       const sub = LG.d.subs.find((x) => x.id === el.dataset.id); if (!sub) return true;
@@ -1934,6 +1935,15 @@
       del: r && (() => { lgSend({ op: 'ldel', list: 'savRecs', id: r.id }); toast('已刪除', () => { lgSend({ op: 'lput', list: 'savRecs', item: lgPure(r) }); }); })
     });
   }
+  function lgStart() {                               // 沒匯入的人：建一本「日常」、預設分類和「現金」帳戶，之後都能改
+    const b = { id: uid('B'), name: '日常', cur: 'TWD', ord: Date.now() / 1000 };
+    lgSend({ op: 'lput', list: 'books', item: b });
+    for (const [c, inc] of LG_CAT0) lgSend({ op: 'lput', list: 'cats', item: lgPure({ id: uid('C'), book: b.id, name: c, inc: inc || undefined, subs: [] }) });
+    const a = { id: uid('A'), name: '現金', cur: 'TWD', ord: Date.now() / 1000 };
+    lgSend({ op: 'lput', list: 'accts', item: a });
+    LG.book = b.id; LG.view = 'list'; lgStore('kos.lgbook', b.id); lgStore('kos.lgacct', a.id);
+  }
+  const LG_CAT0 = [['餐飲'], ['交通'], ['購物'], ['居家'], ['娛樂'], ['醫療'], ['其他'], ['薪水', 1], ['其他收入', 1]];
   function openLedBooks() {
     lgForm({
       title: '帳本', back: lgBack('list'), f: {}, fields: () => [],
@@ -1952,7 +1962,7 @@
         const name = f.name.trim(); if (!name) return '請填名稱。';
         const item = lgPure({ ...(b || {}), id: b?.id || uid('B'), name, cur: f.cur, ord: b?.ord ?? Date.now() / 1000 });
         lgSend({ op: 'lput', list: 'books', item });
-        if (!b) { for (const [c, inc] of [['餐飲'], ['交通'], ['購物'], ['居家'], ['其他'], ['收入', 1]]) lgSend({ op: 'lput', list: 'cats', item: lgPure({ id: uid('C'), book: item.id, name: c, inc: inc || undefined, subs: [] }) }); LG.book = item.id; }
+        if (!b) { for (const [c, inc] of LG_CAT0) lgSend({ op: 'lput', list: 'cats', item: lgPure({ id: uid('C'), book: item.id, name: c, inc: inc || undefined, subs: [] }) }); LG.book = item.id; }
       },
       del: b && (() => {
         if (n) return `還有 ${n} 筆紀錄，先刪掉或移到別的帳本才能刪。`;
